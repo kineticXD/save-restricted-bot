@@ -136,52 +136,57 @@ _status_last_edit: dict[int, float] = {}
 
 
 class StatusBox:
-    """Self-healing status message: edits in place, or posts a fresh message if edits are blocked."""
+    """Self-healing status message: edits smoothly every >=4s, or posts a fresh message if stuck."""
 
     def __init__(self, msg: Message | None, reply_fn, owner_key: int | None = None):
         self.msg = msg
         self.reply_fn = reply_fn
         self.owner_key = owner_key
         self.last_text = ""
+        self.last_success_at = 0.0
 
     async def update(self, text: str, *, force: bool = False) -> None:
         if self.owner_key is not None:
             active_progress[self.owner_key] = text
         self.last_text = text
+        now = time.monotonic()
+
         if self.msg is None:
             try:
                 self.msg = await self.reply_fn(text, parse_mode=enums.ParseMode.DISABLED)
                 if self.msg is not None:
-                    _status_last_edit[int(getattr(self.msg, "id", 0) or 0)] = time.monotonic()
+                    now = time.monotonic()
+                    self.last_success_at = now
+                    _status_last_edit[int(getattr(self.msg, "id", 0) or 0)] = now
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Could not send initial status message: %s", exc)
             return
 
         msg_id = int(getattr(self.msg, "id", 0) or 0)
-        now = time.monotonic()
         cooldown = _status_cooldowns.get(msg_id, 0.0)
         if now < cooldown:
-            if not force:
-                return
-            # On forced critical updates (like batch finish), post a fresh message instead of dropping it
-            await self._replace_with_fresh(text)
+            if force or (self.last_success_at and now - self.last_success_at >= 15.0):
+                await self._replace_with_fresh(text)
             return
 
-        if not force and (now - _status_last_edit.get(msg_id, 0.0)) < 3.0:
+        if not force and (now - _status_last_edit.get(msg_id, 0.0)) < 4.0:
             return
 
         try:
             await self.msg.edit_text(text, parse_mode=enums.ParseMode.DISABLED)
-            _status_last_edit[msg_id] = time.monotonic()
+            now = time.monotonic()
+            self.last_success_at = now
+            _status_last_edit[msg_id] = now
         except Exception as exc:  # noqa: BLE001
             name = type(exc).__name__
             if name == "MessageNotModified":
+                self.last_success_at = time.monotonic()
                 return
             if name == "FloodWait":
                 wait_s = max(1, int(getattr(exc, "value", 5) or 5))
                 _status_cooldowns[msg_id] = time.monotonic() + wait_s + 1.0
                 logger.warning("Status edit FloodWait (%ss) on msg %s", wait_s, msg_id)
-                if wait_s > 10 or force:
+                if force or wait_s > 8 or (self.last_success_at and now - self.last_success_at >= 15.0):
                     await self._replace_with_fresh(text)
                 return
             logger.warning("Status edit failed (%s: %s); posting fresh status message", name, exc)
@@ -192,8 +197,10 @@ class StatusBox:
         try:
             fresh = await self.reply_fn(text, parse_mode=enums.ParseMode.DISABLED)
             if fresh is not None:
+                now = time.monotonic()
                 self.msg = fresh
-                _status_last_edit[int(getattr(fresh, "id", 0) or 0)] = time.monotonic()
+                self.last_success_at = now
+                _status_last_edit[int(getattr(fresh, "id", 0) or 0)] = now
                 if old is not None and hasattr(old, "delete"):
                     try:
                         await old.delete()
@@ -727,7 +734,6 @@ async def _execute_batch_job(
                 f"🔎 Checking range {index}/{pairs_count}...\n"
                 f"Source chat: {start_ref.chat_id}\n"
                 f"IDs: {start_ref.message_id} → {end_ref.message_id}",
-                force=True,
             )
             default_only = _parse_kind_list(preferences.get('media_filter', '')) if preferences.get('media_filter') else None
             only_kinds = set(metadata.get('only') or []) or default_only
@@ -863,7 +869,6 @@ async def _execute_batch_job(
                 f"Section: {section_title or ('Topic ' + str(topic_id or '—'))}\n"
                 f"Messages in this range: {len(messages)}\n"
                 f"Overall uploaded: {success_count}/{selected_total}",
-                force=True,
             )
 
             batch_state['range_num'] = range_number
