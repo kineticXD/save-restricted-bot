@@ -89,7 +89,7 @@ class WaguriUpgradeTests(unittest.TestCase):
         self.assertIn("total_scan_span = sum(", fn_body)
         self.assertIn("def _batch_header()", fn_body)
         self.assertIn("_fmt_size(batch_bytes)", fn_body)
-        self.assertLess(fn_body.index("try:"), fn_body.index("status_msg = await message.reply_text("))
+        self.assertLess(fn_body.index("try:"), fn_body.index("await status_msg.update("))
 
 
     def test_status_edit_floodwait_backoff_and_first_tick(self):
@@ -98,6 +98,15 @@ class WaguriUpgradeTests(unittest.TestCase):
         self.assertIn("_status_cooldowns", save_src)
         self.assertIn('if name == "FloodWait":', save_src)
         self.assertIn('first_tick = state["pct"] == -1', tr_src)
+
+
+    def test_status_box_and_progress_command_present(self):
+        save_src = (ROOT / "plugins/save.py").read_text(encoding="utf-8")
+        main_src = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("class StatusBox:", save_src)
+        self.assertIn("_replace_with_fresh", save_src)
+        self.assertIn('filters.command("progress")', save_src)
+        self.assertIn('"progress"', main_src)
 
 
 if __name__ == "__main__":

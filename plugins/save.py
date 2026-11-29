@@ -42,6 +42,7 @@ MAX_MULTI_MESSAGES = 2_000        # total selected messages across all ranges
 FETCH_CHUNK = 100
 active_jobs = {}
 pause_events: dict[int, asyncio.Event] = {}
+active_progress: dict[int, str] = {}
 
 VALID_MEDIA_KINDS = {
     "photo", "video", "document", "audio", "voice",
@@ -134,18 +135,89 @@ _status_cooldowns: dict[int, float] = {}
 _status_last_edit: dict[int, float] = {}
 
 
-async def _edit_status(status_message: Message | None, text: str, *, force: bool = False):
+class StatusBox:
+    """Self-healing status message: edits in place, or posts a fresh message if edits are blocked."""
+
+    def __init__(self, msg: Message | None, reply_fn, owner_key: int | None = None):
+        self.msg = msg
+        self.reply_fn = reply_fn
+        self.owner_key = owner_key
+        self.last_text = ""
+
+    async def update(self, text: str, *, force: bool = False) -> None:
+        if self.owner_key is not None:
+            active_progress[self.owner_key] = text
+        self.last_text = text
+        if self.msg is None:
+            try:
+                self.msg = await self.reply_fn(text, parse_mode=enums.ParseMode.DISABLED)
+                if self.msg is not None:
+                    _status_last_edit[int(getattr(self.msg, "id", 0) or 0)] = time.monotonic()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not send initial status message: %s", exc)
+            return
+
+        msg_id = int(getattr(self.msg, "id", 0) or 0)
+        now = time.monotonic()
+        cooldown = _status_cooldowns.get(msg_id, 0.0)
+        if now < cooldown:
+            if not force:
+                return
+            # On forced critical updates (like batch finish), post a fresh message instead of dropping it
+            await self._replace_with_fresh(text)
+            return
+
+        if not force and (now - _status_last_edit.get(msg_id, 0.0)) < 3.0:
+            return
+
+        try:
+            await self.msg.edit_text(text, parse_mode=enums.ParseMode.DISABLED)
+            _status_last_edit[msg_id] = time.monotonic()
+        except Exception as exc:  # noqa: BLE001
+            name = type(exc).__name__
+            if name == "MessageNotModified":
+                return
+            if name == "FloodWait":
+                wait_s = max(1, int(getattr(exc, "value", 5) or 5))
+                _status_cooldowns[msg_id] = time.monotonic() + wait_s + 1.0
+                logger.warning("Status edit FloodWait (%ss) on msg %s", wait_s, msg_id)
+                if wait_s > 10 or force:
+                    await self._replace_with_fresh(text)
+                return
+            logger.warning("Status edit failed (%s: %s); posting fresh status message", name, exc)
+            await self._replace_with_fresh(text)
+
+    async def _replace_with_fresh(self, text: str) -> None:
+        old = self.msg
+        try:
+            fresh = await self.reply_fn(text, parse_mode=enums.ParseMode.DISABLED)
+            if fresh is not None:
+                self.msg = fresh
+                _status_last_edit[int(getattr(fresh, "id", 0) or 0)] = time.monotonic()
+                if old is not None and hasattr(old, "delete"):
+                    try:
+                        await old.delete()
+                    except Exception:
+                        pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not post replacement status message: %s", exc)
+
+
+async def _edit_status(status_target: Message | StatusBox | None, text: str, *, force: bool = False):
     """Status edits are best-effort, FloodWait-aware, and never stall a transfer."""
-    if status_message is None:
+    if status_target is None:
         return
-    msg_id = int(getattr(status_message, "id", 0) or 0)
+    if isinstance(status_target, StatusBox):
+        await status_target.update(text, force=force)
+        return
+    msg_id = int(getattr(status_target, "id", 0) or 0)
     now = time.monotonic()
     if now < _status_cooldowns.get(msg_id, 0.0):
         return
     if not force and (now - _status_last_edit.get(msg_id, 0.0)) < 2.5:
         return
     try:
-        await status_message.edit_text(text, parse_mode=enums.ParseMode.DISABLED)
+        await status_target.edit_text(text, parse_mode=enums.ParseMode.DISABLED)
         _status_last_edit[msg_id] = time.monotonic()
     except Exception as exc:  # noqa: BLE001
         name = type(exc).__name__
@@ -156,7 +228,7 @@ async def _edit_status(status_message: Message | None, text: str, *, force: bool
             return
         if name in {"MessageNotModified", "MessageIdInvalid", "MessageToEditNotFound"}:
             return
-        logger.debug("Could not update transfer status: %s", exc)
+        logger.warning("Could not update transfer status (%s): %s", name, exc)
 
 
 async def _fetch_messages_ordered(reader, chat_id, message_ids):
@@ -620,13 +692,14 @@ async def _execute_batch_job(
         max(0, end_ref.message_id - start_ref.message_id + 1)
         for start_ref, end_ref, _metadata in parsed_pairs
     )
-    status_msg = None
+    status_msg = StatusBox(None, message.reply_text, owner_key=owner_key)
 
     try:
-        status_msg = await message.reply_text(
+        await status_msg.update(
             f"⏳ Preparing {pairs_count} range(s)...\n"
             f"Combined ID scan span: {total_scan_span:,}\n"
-            "No uploads will start until every range has been checked."
+            "No uploads will start until every range has been checked.",
+            force=True,
         )
         reader = get_userbot(client)
         poster = get_poster(client)
@@ -653,7 +726,8 @@ async def _execute_batch_job(
                 status_msg,
                 f"🔎 Checking range {index}/{pairs_count}...\n"
                 f"Source chat: {start_ref.chat_id}\n"
-                f"IDs: {start_ref.message_id} → {end_ref.message_id}"
+                f"IDs: {start_ref.message_id} → {end_ref.message_id}",
+                force=True,
             )
             default_only = _parse_kind_list(preferences.get('media_filter', '')) if preferences.get('media_filter') else None
             only_kinds = set(metadata.get('only') or []) or default_only
@@ -788,7 +862,8 @@ async def _execute_batch_job(
                 f"📤 Starting range {range_number}/{pairs_count}\n"
                 f"Section: {section_title or ('Topic ' + str(topic_id or '—'))}\n"
                 f"Messages in this range: {len(messages)}\n"
-                f"Overall uploaded: {success_count}/{selected_total}"
+                f"Overall uploaded: {success_count}/{selected_total}",
+                force=True,
             )
 
             batch_state['range_num'] = range_number
@@ -917,8 +992,9 @@ async def _execute_batch_job(
             )
         else:
             clear_batch_checkpoint(owner_key)
-        if status_msg is not None:
-            _status_cooldowns.pop(int(getattr(status_msg, 'id', 0) or 0), None)
+        raw_msg = status_msg.msg if isinstance(status_msg, StatusBox) else status_msg
+        if raw_msg is not None:
+            _status_cooldowns.pop(int(getattr(raw_msg, 'id', 0) or 0), None)
         await _edit_status(status_msg, result, force=True)
 
     except Exception as exc:  # noqa: BLE001
@@ -928,8 +1004,10 @@ async def _execute_batch_job(
     finally:
         active_jobs.pop(owner_key, None)
         pause_events.pop(owner_key, None)
-        if status_msg is not None:
-            mid = int(getattr(status_msg, 'id', 0) or 0)
+        active_progress.pop(owner_key, None)
+        raw_msg = status_msg.msg if isinstance(status_msg, StatusBox) else status_msg
+        if raw_msg is not None:
+            mid = int(getattr(raw_msg, 'id', 0) or 0)
             _status_cooldowns.pop(mid, None)
             _status_last_edit.pop(mid, None)
 
@@ -1010,3 +1088,13 @@ async def resume_batch(client: Client, message: Message):
         resume_after_id=int(checkpoint.get("last_message_id") or 0),
         initial_success=int(checkpoint.get("success_count") or 0),
     )
+
+
+@Client.on_message(filters.command("progress") & filters.user(OWNER_ID))
+async def progress_command(client: Client, message: Message):
+    owner_key = int(OWNER_ID)
+    if owner_key not in active_jobs:
+        await message.reply_text("There is no active batch right now.")
+        return
+    snapshot = active_progress.get(owner_key) or "⏳ Batch is running (preparing)..."
+    await message.reply_text(snapshot, parse_mode=enums.ParseMode.DISABLED)

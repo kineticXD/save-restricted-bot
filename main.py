@@ -135,6 +135,7 @@ async def register_bot_commands(bot):
         BotCommand("clearreplace", "Clear all replacement rules"),
         BotCommand("setpin", "Enable or disable auto-pin"),
         BotCommand("stats", "Show transfer and safety status"),
+        BotCommand("progress", "Show live batch progress bar"),
         BotCommand("pause", "Pause the active batch"),
         BotCommand("resume", "Resume a paused or interrupted batch"),
         BotCommand("setfilter", "Filter media types for batches"),
