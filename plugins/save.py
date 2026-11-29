@@ -168,9 +168,9 @@ class StatusBox:
                     await self._replace_with_fresh(text)
                 return
 
-            if not force and (now - _status_last_edit.get(msg_id, 0.0)) < 3.0:
-                return
-
+            # Progress callbacks are already throttled in transfer.py. Do not
+            # discard a newer status here: a skipped edit may be the final tick.
+            # FloodWait is handled below and establishes a per-message cooldown.
             try:
                 await self.msg.edit_text(text, parse_mode=enums.ParseMode.DISABLED)
                 now = time.monotonic()
