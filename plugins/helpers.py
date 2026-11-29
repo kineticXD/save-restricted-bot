@@ -15,8 +15,8 @@ from storage import get_target
 logger = logging.getLogger(__name__)
 
 # --- TRANSFER SAFETY SETTINGS ---
-MIN_DELAY = 2.0
-MAX_DELAY = 5.0
+MIN_DELAY = 0.3
+MAX_DELAY = 0.8
 FLOOD_MULTIPLIER = 1.3
 MAX_FLOODS_PER_DAY = 3
 

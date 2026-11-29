@@ -100,13 +100,15 @@ class WaguriUpgradeTests(unittest.TestCase):
         self.assertIn('first_tick = state["pct"] == -1', tr_src)
 
 
-    def test_status_box_and_progress_command_present(self):
+    def test_status_box_replace_now_and_high_speed_config(self):
         save_src = (ROOT / "plugins/save.py").read_text(encoding="utf-8")
         main_src = (ROOT / "main.py").read_text(encoding="utf-8")
+        helpers_src = (ROOT / "plugins/helpers.py").read_text(encoding="utf-8")
         self.assertIn("class StatusBox:", save_src)
-        self.assertIn("_replace_with_fresh", save_src)
-        self.assertIn('filters.command("progress")', save_src)
-        self.assertIn('"progress"', main_src)
+        self.assertIn("async def replace_now(", save_src)
+        self.assertNotIn('filters.command("progress")', save_src)
+        self.assertIn("max_concurrent_transmissions", main_src)
+        self.assertIn("MIN_DELAY = 0.3", helpers_src)
 
 
 if __name__ == "__main__":

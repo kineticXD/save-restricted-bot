@@ -3,6 +3,7 @@ print("BOOTING APP...", flush=True)
 import os
 import sys
 import asyncio
+import inspect
 import logging
 from threading import Thread
 
@@ -89,6 +90,19 @@ def create_clients():
     session_dir = os.environ.get("SESSION_DIR") or os.environ.get("DATA_DIR", "data")
     os.makedirs(session_dir, exist_ok=True)
 
+    def _client_perf_kwargs() -> dict:
+        desired = {
+            "max_concurrent_transmissions": int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", 8) or 8),
+            "workers": int(os.environ.get("CLIENT_WORKERS", 16) or 16),
+            "sleep_threshold": 30,
+        }
+        try:
+            params = inspect.signature(Client.__init__).parameters
+            return {k: v for k, v in desired.items() if k in params}
+        except (TypeError, ValueError):
+            return {}
+
+    perf = _client_perf_kwargs()
     bot = Client(
         "SaveBot",
         api_id=API_ID,
@@ -96,6 +110,7 @@ def create_clients():
         bot_token=BOT_TOKEN,
         plugins=dict(root="plugins"),
         workdir=session_dir,
+        **perf,
     )
     userbot = Client(
         "SaveUser",
@@ -103,6 +118,7 @@ def create_clients():
         api_hash=API_HASH,
         session_string=SESSION_STRING,
         in_memory=True,
+        **perf,
     )
 
     # The bot account posts; the signed-in user session only reads source chats.
@@ -135,7 +151,6 @@ async def register_bot_commands(bot):
         BotCommand("clearreplace", "Clear all replacement rules"),
         BotCommand("setpin", "Enable or disable auto-pin"),
         BotCommand("stats", "Show transfer and safety status"),
-        BotCommand("progress", "Show live batch progress bar"),
         BotCommand("pause", "Pause the active batch"),
         BotCommand("resume", "Resume a paused or interrupted batch"),
         BotCommand("setfilter", "Filter media types for batches"),

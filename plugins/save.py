@@ -42,7 +42,6 @@ MAX_MULTI_MESSAGES = 2_000        # total selected messages across all ranges
 FETCH_CHUNK = 100
 active_jobs = {}
 pause_events: dict[int, asyncio.Event] = {}
-active_progress: dict[int, str] = {}
 
 VALID_MEDIA_KINDS = {
     "photo", "video", "document", "audio", "voice",
@@ -147,8 +146,6 @@ class StatusBox:
         self._lock = asyncio.Lock()
 
     async def update(self, text: str, *, force: bool = False) -> None:
-        if self.owner_key is not None:
-            active_progress[self.owner_key] = text
         self.last_text = text
 
         async with self._lock:
@@ -193,6 +190,11 @@ class StatusBox:
                     return
                 logger.warning("Status edit failed (%s: %s); posting fresh status message", name, exc)
                 await self._replace_with_fresh(text)
+
+    async def replace_now(self, text: str) -> None:
+        async with self._lock:
+            self.last_text = text
+            await self._replace_with_fresh(text)
 
     async def _replace_with_fresh(self, text: str) -> None:
         old = self.msg
@@ -865,13 +867,10 @@ async def _execute_batch_job(
                     message_thread_id=target_thread,
                 )
 
-            await _edit_status(
-                status_msg,
-                f"📤 Starting range {range_number}/{pairs_count}\n"
-                f"Section: {section_title or ('Topic ' + str(topic_id or '—'))}\n"
-                f"Messages in this range: {len(messages)}\n"
-                f"Overall uploaded: {success_count}/{selected_total}",
-                force=True,
+            await status_msg.replace_now(
+                f"{_batch_header()}\n\n"
+                f"📤 Starting range {range_number}/{pairs_count}: {section_title or ('Topic ' + str(topic_id or '—'))}\n\n"
+                f"Use /pause or /cancel."
             )
 
             batch_state['range_num'] = range_number
@@ -1012,7 +1011,6 @@ async def _execute_batch_job(
     finally:
         active_jobs.pop(owner_key, None)
         pause_events.pop(owner_key, None)
-        active_progress.pop(owner_key, None)
         raw_msg = status_msg.msg if isinstance(status_msg, StatusBox) else status_msg
         if raw_msg is not None:
             mid = int(getattr(raw_msg, 'id', 0) or 0)
@@ -1096,13 +1094,3 @@ async def resume_batch(client: Client, message: Message):
         resume_after_id=int(checkpoint.get("last_message_id") or 0),
         initial_success=int(checkpoint.get("success_count") or 0),
     )
-
-
-@Client.on_message(filters.command("progress") & filters.user(OWNER_ID))
-async def progress_command(client: Client, message: Message):
-    owner_key = int(OWNER_ID)
-    if owner_key not in active_jobs:
-        await message.reply_text("There is no active batch right now.")
-        return
-    snapshot = active_progress.get(owner_key) or "⏳ Batch is running (preparing)..."
-    await message.reply_text(snapshot, parse_mode=enums.ParseMode.DISABLED)
