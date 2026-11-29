@@ -92,5 +92,13 @@ class WaguriUpgradeTests(unittest.TestCase):
         self.assertLess(fn_body.index("try:"), fn_body.index("status_msg = await message.reply_text("))
 
 
+    def test_status_edit_floodwait_backoff_and_first_tick(self):
+        save_src = (ROOT / "plugins/save.py").read_text(encoding="utf-8")
+        tr_src = (ROOT / "plugins/transfer.py").read_text(encoding="utf-8")
+        self.assertIn("_status_cooldowns", save_src)
+        self.assertIn('if name == "FloodWait":', save_src)
+        self.assertIn('first_tick = state["pct"] == -1', tr_src)
+
+
 if __name__ == "__main__":
     unittest.main()

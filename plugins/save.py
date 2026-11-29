@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import shlex
+import time
 
 from pyrogram import Client, filters, enums
 from pyrogram.types import Message
@@ -129,14 +130,31 @@ async def _destination(client, message):
     return await get_destination(message, OWNER_ID)
 
 
-async def _edit_status(status_message: Message | None, text: str):
+_status_cooldowns: dict[int, float] = {}
+_status_last_edit: dict[int, float] = {}
+
+
+async def _edit_status(status_message: Message | None, text: str, *, force: bool = False):
+    """Status edits are best-effort, FloodWait-aware, and never stall a transfer."""
     if status_message is None:
         return
-    """Status edits are best-effort and must not stop a transfer."""
+    msg_id = int(getattr(status_message, "id", 0) or 0)
+    now = time.monotonic()
+    if now < _status_cooldowns.get(msg_id, 0.0):
+        return
+    if not force and (now - _status_last_edit.get(msg_id, 0.0)) < 2.5:
+        return
     try:
         await status_message.edit_text(text, parse_mode=enums.ParseMode.DISABLED)
+        _status_last_edit[msg_id] = time.monotonic()
     except Exception as exc:  # noqa: BLE001
-        if type(exc).__name__ in {"MessageNotModified", "MessageIdInvalid", "MessageToEditNotFound"}:
+        name = type(exc).__name__
+        if name == "FloodWait":
+            wait_s = max(1, int(getattr(exc, "value", 5) or 5))
+            _status_cooldowns[msg_id] = time.monotonic() + wait_s + 1.0
+            logger.warning("Status edit FloodWait (%ss) on msg %s; backing off", wait_s, msg_id)
+            return
+        if name in {"MessageNotModified", "MessageIdInvalid", "MessageToEditNotFound"}:
             return
         logger.debug("Could not update transfer status: %s", exc)
 
@@ -621,7 +639,7 @@ async def _execute_batch_job(
 
         for index, (start_ref, end_ref, metadata) in enumerate(parsed_pairs, start=1):
             if cancel_event.is_set():
-                await _edit_status(status_msg, "🛑 Cancelled during preparation; nothing was uploaded.")
+                await _edit_status(status_msg, "🛑 Cancelled during preparation; nothing was uploaded.", force=True)
                 return
 
             source_key = str(start_ref.chat_id)
@@ -899,15 +917,21 @@ async def _execute_batch_job(
             )
         else:
             clear_batch_checkpoint(owner_key)
-        await _edit_status(status_msg, result)
+        if status_msg is not None:
+            _status_cooldowns.pop(int(getattr(status_msg, 'id', 0) or 0), None)
+        await _edit_status(status_msg, result, force=True)
 
     except Exception as exc:  # noqa: BLE001
         logger.exception("Batch preparation/upload failed")
-        await _edit_status(status_msg, f"❌ Batch failed: {_telegram_error_text(exc)}")
+        await _edit_status(status_msg, f"❌ Batch failed: {_telegram_error_text(exc)}", force=True)
 
     finally:
         active_jobs.pop(owner_key, None)
         pause_events.pop(owner_key, None)
+        if status_msg is not None:
+            mid = int(getattr(status_msg, 'id', 0) or 0)
+            _status_cooldowns.pop(mid, None)
+            _status_last_edit.pop(mid, None)
 
 
 @Client.on_message(filters.command("cancel") & filters.user(OWNER_ID))

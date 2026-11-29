@@ -232,7 +232,7 @@ async def _stage(on_stage: StageCallback, text: str):
         logger.debug("Progress/status update skipped: %s", exc)
 
 
-def _progress_cb(on_stage: StageCallback, label: str, interval: float = 2.5):
+def _progress_cb(on_stage: StageCallback, label: str, interval: float = 3.5):
     """Create a throttled, concurrency-safe progress callback with a stable bar."""
     if not on_stage:
         return None
@@ -267,14 +267,13 @@ def _progress_cb(on_stage: StageCallback, label: str, interval: float = 2.5):
         now = time.monotonic()
         finished = current >= total
 
-        if not finished and percent == state["pct"] and now - state["last"] < interval:
-            return
-        if not finished and now - state["last"] < interval:
+        first_tick = state["pct"] == -1
+        if not finished and not first_tick and now - state["last"] < interval:
             return
 
         async with lock:
             now = time.monotonic()
-            if not finished and now - state["last"] < interval:
+            if not finished and state["pct"] != -1 and now - state["last"] < interval:
                 return
 
             filled = max(0, min(10, percent // 10))
