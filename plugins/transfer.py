@@ -1303,16 +1303,102 @@ async def reupload(
     )
 
 
+_copy_unavailable: set[tuple[int, str, str]] = set()
+
+
+def _is_dual_copy_skip_error(exc: Exception) -> bool:
+    """Errors that mean this client cannot copy_message between these chats; fall back safely."""
+    if _is_copy_fallback_error(exc):
+        return True
+    name = type(exc).__name__
+    return name in {
+        "ChannelPrivate",
+        "ChannelInvalid",
+        "PeerIdInvalid",
+        "UserNotParticipant",
+        "ChatWriteForbidden",
+        "ChatAdminRequired",
+        "ChatRestricted",
+        "RightForbidden",
+        "ChatSendMediaForbidden",
+        "ChatSendPhotosForbidden",
+        "ChatSendVideosForbidden",
+        "ChatSendDocsForbidden",
+    }
+
+
+def _can_use_server_copy(source_msg, custom_filename, custom_caption, preferences) -> bool:
+    if FORCE_REUPLOAD or is_protected(source_msg) or custom_filename or custom_caption is not None:
+        return False
+    if not preferences:
+        return True
+    if preferences.get("caption_mode", "keep") != "keep":
+        return False
+    if preferences.get("replace_rules"):
+        return False
+    thumb_mode = preferences.get("thumb_mode", "source")
+    if thumb_mode == "none":
+        return False
+    if thumb_mode == "custom" and preferences.get("thumb_path"):
+        return False
+    return True
+
+
 async def copy_or_reupload(
     reader, source_chat, source_msg, target_chat, thread_id=None,
     on_stage: StageCallback = None, sender=None, custom_filename=None,
     custom_caption=None, preferences=None,
 ) -> str:
-    """Copy when possible; refresh stale source references and re-upload on fallback."""
+    """Copy server-side when forwarding is allowed; refresh or re-upload on fallback."""
     sender = sender or reader
     current_msg = source_msg
+    can_copy = _can_use_server_copy(source_msg, custom_filename, custom_caption, preferences)
 
-    if sender is reader and not (FORCE_REUPLOAD or is_protected(source_msg) or custom_filename or custom_caption is not None or preferences and preferences.get("caption_mode") != "keep" or preferences and preferences.get("replace_rules") or preferences and preferences.get("thumb_path") or preferences and preferences.get("auto_pin")):
+    if can_copy and sender is not reader:
+        # Dual-client fast path: try bot (sender) first, then userbot (reader) if both
+        # are in their respective chats. Falls through cleanly to reupload() on any
+        # chat-access or content-protection error.
+        for client_obj in (sender, reader):
+            cache_key = (id(client_obj), str(source_chat), str(target_chat))
+            if cache_key in _copy_unavailable:
+                continue
+            try:
+                await _send_result(
+                    client_obj, "copy_message", target_chat, preferences,
+                    chat_id=target_chat,
+                    from_chat_id=source_chat,
+                    message_id=source_msg.id,
+                    message_thread_id=thread_id,
+                )
+                return "copied"
+            except Exception as exc:  # noqa: BLE001
+                if _is_file_reference_error(exc):
+                    refreshed = await _refresh_source_message(
+                        reader, source_chat, getattr(source_msg, "id", None)
+                    )
+                    if refreshed is not None:
+                        current_msg = refreshed
+                        try:
+                            await _send_result(
+                                client_obj, "copy_message", target_chat, preferences,
+                                chat_id=target_chat,
+                                from_chat_id=source_chat,
+                                message_id=current_msg.id,
+                                message_thread_id=thread_id,
+                            )
+                            return "copied_after_refresh"
+                        except Exception as retry_exc:  # noqa: BLE001
+                            exc = retry_exc
+                if _is_dual_copy_skip_error(exc):
+                    _copy_unavailable.add(cache_key)
+                    logger.info(
+                        "Server copy unavailable via %s for %s -> %s (%s)",
+                        type(client_obj).__name__, source_chat, target_chat, type(exc).__name__,
+                    )
+                    continue
+                raise
+
+    if can_copy and sender is reader and not (preferences and preferences.get("auto_pin")):
         try:
             await _send_result(
                 reader, "copy_message", target_chat, preferences,

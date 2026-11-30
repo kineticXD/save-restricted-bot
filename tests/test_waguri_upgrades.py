@@ -108,7 +108,15 @@ class WaguriUpgradeTests(unittest.TestCase):
         self.assertIn("async def replace_now(", save_src)
         self.assertNotIn('filters.command("progress")', save_src)
         self.assertIn("max_concurrent_transmissions", main_src)
-        self.assertIn("MIN_DELAY = 0.3", helpers_src)
+        self.assertIn("MIN_DELAY = 0.05", helpers_src)
+
+
+    def test_dual_client_copy_message_fast_path_present(self):
+        tr_src = (ROOT / "plugins/transfer.py").read_text(encoding="utf-8")
+        self.assertIn("def _can_use_server_copy(", tr_src)
+        self.assertIn("def _is_dual_copy_skip_error(", tr_src)
+        self.assertIn("for client_obj in (sender, reader):", tr_src)
+        self.assertIn("_copy_unavailable", tr_src)
 
 
 if __name__ == "__main__":
