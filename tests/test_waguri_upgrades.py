@@ -108,7 +108,7 @@ class WaguriUpgradeTests(unittest.TestCase):
         self.assertIn("async def replace_now(", save_src)
         self.assertNotIn('filters.command("progress")', save_src)
         self.assertIn("max_concurrent_transmissions", main_src)
-        self.assertIn("MIN_DELAY = 0.05", helpers_src)
+        self.assertIn("MIN_DELAY = 0.3", helpers_src)
 
 
     def test_dual_client_copy_message_fast_path_present(self):
