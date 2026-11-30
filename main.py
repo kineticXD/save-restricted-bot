@@ -140,6 +140,7 @@ async def register_bot_commands(bot):
         BotCommand("upload", "Upload the replied-to message"),
         BotCommand("yt", "Download YouTube video to Telegram"),
         BotCommand("yta", "Download YouTube audio (MP3) to Telegram"),
+        BotCommand("setytcookies", "Save YouTube cookies.txt for yt-dlp"),
         BotCommand("settarget", "Set the destination group"),
         BotCommand("target", "Show the saved destination"),
         BotCommand("cleartarget", "Clear the destination group"),

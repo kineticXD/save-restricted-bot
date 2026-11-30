@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
 import shutil
@@ -26,7 +27,7 @@ from plugins.transfer import (
     _safe_local_name,
     _transfer_lock,
 )
-from storage import get_preferences, record_transfer_stats
+from storage import DATA_DIR, get_preferences, record_transfer_stats
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +64,30 @@ def _normalize_url(url: str) -> str:
     return raw
 
 
+def resolve_youtube_cookiefile() -> str | None:
+    """Return a path to a Netscape cookies.txt file if configured via env or /setytcookies."""
+    env_path = os.environ.get("YT_COOKIES_FILE", "").strip()
+    if env_path and os.path.isfile(env_path) and os.path.getsize(env_path) > 0:
+        return env_path
+
+    default_path = os.path.join(DATA_DIR, "youtube_cookies.txt")
+    b64 = os.environ.get("YT_COOKIES_B64", "").strip()
+    if b64:
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            decoded = base64.b64decode(b64)
+            if decoded:
+                with open(default_path, "wb") as f:
+                    f.write(decoded)
+                return default_path
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not decode YT_COOKIES_B64: %s", exc)
+
+    if os.path.isfile(default_path) and os.path.getsize(default_path) > 0:
+        return default_path
+    return None
+
+
 def _build_ydl_opts(tmpdir: str, audio_only: bool, has_ffmpeg: bool, progress_hook=None) -> dict:
     outtmpl = os.path.join(tmpdir, "%(title).80s.%(ext)s")
     opts: dict = {
@@ -75,6 +100,12 @@ def _build_ydl_opts(tmpdir: str, audio_only: bool, has_ffmpeg: bool, progress_ho
     }
     if progress_hook is not None:
         opts["progress_hooks"] = [progress_hook]
+    cookiefile = resolve_youtube_cookiefile()
+    if cookiefile:
+        opts["cookiefile"] = cookiefile
+    proxy = os.environ.get("YT_PROXY", "").strip()
+    if proxy:
+        opts["proxy"] = proxy
 
     if audio_only:
         opts["format"] = "bestaudio/best" if has_ffmpeg else "bestaudio[ext=m4a]/bestaudio/best"
@@ -250,7 +281,14 @@ async def _ytdl_handler(client: Client, message: Message, *, audio_only: bool) -
 
     except Exception as exc:  # noqa: BLE001
         logger.exception("YouTube download/upload failed")
-        await status_box.update(f"❌ YouTube transfer failed: {exc}", force=True)
+        err_text = str(exc)
+        if "Sign in to confirm" in err_text or "cookies" in err_text.lower():
+            err_text += (
+                "\n\n💡 Datacenter IPs trigger YouTube bot checks. "
+                "Export your YouTube cookies.txt and either reply to it with /setytcookies "
+                "or set YT_COOKIES_B64 in your environment variables."
+            )
+        await status_box.update(f"❌ YouTube transfer failed: {err_text}", force=True)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -263,3 +301,32 @@ async def yt_video_command(client: Client, message: Message):
 @Client.on_message(filters.command("yta") & filters.user(OWNER_ID))
 async def yt_audio_command(client: Client, message: Message):
     await _ytdl_handler(client, message, audio_only=True)
+
+
+@Client.on_message(filters.command("setytcookies") & filters.user(OWNER_ID))
+async def set_yt_cookies_command(client: Client, message: Message):
+    reply = getattr(message, "reply_to_message", None)
+    doc = getattr(reply, "document", None) if reply else None
+    if doc is None:
+        await message.reply_text(
+            "Reply to your exported `cookies.txt` file with `/setytcookies`.",
+            parse_mode=enums.ParseMode.MARKDOWN,
+        )
+        return
+    os.makedirs(DATA_DIR, exist_ok=True)
+    dest = os.path.join(DATA_DIR, "youtube_cookies.txt")
+    downloaded = await client.download_media(reply, file_name=dest)
+    if not downloaded or not os.path.isfile(downloaded) or os.path.getsize(downloaded) == 0:
+        await message.reply_text("❌ Failed to save cookies file.")
+        return
+    await message.reply_text("✅ YouTube `cookies.txt` saved. Try `/yt <link>` again.", parse_mode=enums.ParseMode.MARKDOWN)
+
+
+@Client.on_message(filters.command("clearytcookies") & filters.user(OWNER_ID))
+async def clear_yt_cookies_command(client: Client, message: Message):
+    dest = os.path.join(DATA_DIR, "youtube_cookies.txt")
+    if os.path.isfile(dest):
+        os.remove(dest)
+        await message.reply_text("🗑 Saved YouTube `cookies.txt` removed.", parse_mode=enums.ParseMode.MARKDOWN)
+    else:
+        await message.reply_text("No saved YouTube `cookies.txt` found.")

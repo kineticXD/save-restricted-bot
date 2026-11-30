@@ -125,6 +125,8 @@ class WaguriUpgradeTests(unittest.TestCase):
         dock_src = (ROOT / "Dockerfile").read_text(encoding="utf-8")
         main_src = (ROOT / "main.py").read_text(encoding="utf-8")
         self.assertIn("def is_valid_youtube_url(", yt_src)
+        self.assertIn("def resolve_youtube_cookiefile(", yt_src)
+        self.assertIn("setytcookies", yt_src)
         self.assertIn('filters.command(["yt", "ytdl"])', yt_src)
         self.assertIn('filters.command("yta")', yt_src)
         self.assertIn("yt-dlp", req_src)
