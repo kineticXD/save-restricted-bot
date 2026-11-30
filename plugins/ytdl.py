@@ -97,6 +97,7 @@ def _build_ydl_opts(tmpdir: str, audio_only: bool, has_ffmpeg: bool, progress_ho
         "no_warnings": True,
         "restrictfilenames": False,
         "writethumbnail": has_ffmpeg,
+        "remote_components": ["ejs:github"],
     }
     if progress_hook is not None:
         opts["progress_hooks"] = [progress_hook]
@@ -192,20 +193,35 @@ async def _ytdl_handler(client: Client, message: Message, *, audio_only: bool) -
 
         async with _transfer_lock:
             def _run_download():
-                try:
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        return ydl.extract_info(url, download=True)
-                except yt_dlp.utils.DownloadError as first_err:
-                    if "Requested format is not available" not in str(first_err):
+                attempts = [
+                    ydl_opts,
+                    {
+                        **ydl_opts,
+                        "format": "ba/b" if audio_only else "b/bv*+ba/best",
+                        "extractor_args": {"youtube": {"player_client": ["tv", "web_safari", "mweb"]}},
+                    },
+                    {
+                        **{k: v for k, v in ydl_opts.items() if k != "cookiefile"},
+                        "format": "ba/b" if audio_only else "b/bv*+ba/best",
+                        "extractor_args": {"youtube": {"player_client": ["android_vr", "ios", "tv_embedded"]}},
+                    },
+                ]
+                last_err = None
+                for idx, attempt_opts in enumerate(attempts):
+                    opts_copy = dict(attempt_opts)
+                    if idx > 0:
+                        opts_copy.pop("merge_output_format", None)
+                    try:
+                        with yt_dlp.YoutubeDL(opts_copy) as ydl:
+                            return ydl.extract_info(url, download=True)
+                    except yt_dlp.utils.DownloadError as err:
+                        last_err = err
+                        msg = str(err)
+                        if "Requested format is not available" in msg or "Sign in to confirm" in msg:
+                            logger.warning("yt-dlp attempt %s failed (%s); trying next client", idx + 1, msg[:120])
+                            continue
                         raise
-                    fallback_opts = dict(ydl_opts)
-                    fallback_opts["format"] = "ba/b" if audio_only else "b/bv*+ba/best"
-                    fallback_opts["extractor_args"] = {
-                        "youtube": {"player_client": ["android_vr", "ios", "mweb"]}
-                    }
-                    fallback_opts.pop("merge_output_format", None)
-                    with yt_dlp.YoutubeDL(fallback_opts) as ydl:
-                        return ydl.extract_info(url, download=True)
+                raise last_err
 
             info = await asyncio.to_thread(_run_download)
             if not info:

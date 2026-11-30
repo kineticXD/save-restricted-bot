@@ -3,4 +3,4 @@ TgCrypto
 Flask
 python-dotenv
 Pillow>=10.0.0
-yt-dlp>=2024.12.0
+yt-dlp[default]>=2025.11.12
