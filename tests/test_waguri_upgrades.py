@@ -119,5 +119,19 @@ class WaguriUpgradeTests(unittest.TestCase):
         self.assertIn("_copy_unavailable", tr_src)
 
 
+    def test_ytdl_addon_wiring_and_deps(self):
+        yt_src = (ROOT / "plugins/ytdl.py").read_text(encoding="utf-8")
+        req_src = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+        dock_src = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        main_src = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("def is_valid_youtube_url(", yt_src)
+        self.assertIn('filters.command(["yt", "ytdl"])', yt_src)
+        self.assertIn('filters.command("yta")', yt_src)
+        self.assertIn("yt-dlp", req_src)
+        self.assertIn("ffmpeg", dock_src)
+        self.assertIn('"yt"', main_src)
+        self.assertIn('"yta"', main_src)
+
+
 if __name__ == "__main__":
     unittest.main()
