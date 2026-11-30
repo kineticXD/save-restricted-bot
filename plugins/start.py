@@ -87,7 +87,11 @@ async def help_handler(client: Client, message: Message):
         "<code>/clearreplace</code> — clear replacement rules\n"
         "<code>/setpin on|off</code> — auto-pin uploaded posts\n"
         "<code>/stats</code> — transfer status\n"
-        "<code>/cancel</code> — cancel the active batch\n\n"
+        "<code>/cancel</code> — cancel the active batch\n"
+        "<code>/ytdl URL [720p|1080p|audio]</code> — download a YouTube video/Short\n"
+        "<code>/ytstatus</code> — check downloader, cookies and PO-token provider\n"
+        "<code>/setytcookies</code> — reply to a Netscape cookies.txt file to save it\n"
+        "<code>/clearytcookies</code> — remove locally saved YouTube cookies\n\n"
         "Use double quotes around titles or filenames that contain spaces."
     )
     await message.reply_text(text, parse_mode=enums.ParseMode.HTML)

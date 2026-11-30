@@ -16,9 +16,9 @@ logger = logging.getLogger(__name__)
 
 # --- TRANSFER SAFETY SETTINGS ---
 MIN_DELAY = 0.3
-MAX_DELAY = 0.7
+MAX_DELAY = 0.8
 FLOOD_MULTIPLIER = 1.3
-MAX_FLOODS_PER_DAY = 8
+MAX_FLOODS_PER_DAY = 3
 
 
 class SafetyGuard:
@@ -78,8 +78,7 @@ async def safe_execute(func, *args, **kwargs):
             wait_time = e.value * FLOOD_MULTIPLIER
             logger.warning("FloodWait: sleeping for %ss (attempt %s)", wait_time, attempt + 1)
             await asyncio.sleep(wait_time)
-            if int(getattr(e, 'value', 0) or 0) > 15:
-                guard.record_flood()
+            guard.record_flood()
     raise RuntimeError("Telegram rate-limit retry failed. Try again later.")
 
 

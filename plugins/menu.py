@@ -141,7 +141,9 @@ async def menu_callback(client: Client, query: CallbackQuery):
             "• The signed-in source account reads source links.\n"
             "• The bot does not need admin rights if normal members can post.\n"
             "• The source account must be able to access source content.\n"
-            "• Batch uploads run sequentially with rate-limit protection.\n\n"
+            "• Batch uploads run sequentially with rate-limit protection.\n"
+            "• `/ytdl URL [720p|1080p|audio]` downloads YouTube videos/Shorts to the configured destination.\n"
+            "• `/ytstatus` checks the downloader and PO-token provider.\n\n"
             "Open `/help` for the complete command list.",
         ),
     }

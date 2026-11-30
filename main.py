@@ -112,13 +112,29 @@ def create_clients():
         workdir=session_dir,
         **perf,
     )
+    # SaveUser is an on-demand source reader, not an update handler. Disable
+    # update delivery when this Kurigram/Pyrogram-compatible version supports it.
+    # Signature-checking keeps this compatible with versions lacking no_updates.
+    user_options = dict(perf)
+    try:
+        if "no_updates" in inspect.signature(Client.__init__).parameters:
+            user_options["no_updates"] = True
+            logger.info("SaveUser: no_updates=True (update delivery disabled)")
+        else:
+            logger.warning(
+                "SaveUser: this client version does not expose no_updates; "
+                "update delivery remains enabled"
+            )
+    except (TypeError, ValueError):
+        logger.warning("Could not inspect Client signature; leaving SaveUser update setting unchanged")
+
     userbot = Client(
         "SaveUser",
         api_id=API_ID,
         api_hash=API_HASH,
         session_string=SESSION_STRING,
         in_memory=True,
-        **perf,
+        **user_options,
     )
 
     # The bot account posts; the signed-in user session only reads source chats.
@@ -138,9 +154,6 @@ async def register_bot_commands(bot):
         BotCommand("batch", "Upload one message range"),
         BotCommand("multibatch", "Upload multiple titled ranges"),
         BotCommand("upload", "Upload the replied-to message"),
-        BotCommand("yt", "Download YouTube video to Telegram"),
-        BotCommand("yta", "Download YouTube audio (MP3) to Telegram"),
-        BotCommand("setytcookies", "Save YouTube cookies.txt for yt-dlp"),
         BotCommand("settarget", "Set the destination group"),
         BotCommand("target", "Show the saved destination"),
         BotCommand("cleartarget", "Clear the destination group"),
@@ -159,6 +172,10 @@ async def register_bot_commands(bot):
         BotCommand("setfilter", "Filter media types for batches"),
         BotCommand("resetguard", "Reset the FloodWait safety circuit"),
         BotCommand("cancel", "Cancel the active batch"),
+        BotCommand("ytdl", "Download a YouTube video or Short"),
+        BotCommand("ytstatus", "Check YouTube downloader readiness"),
+        BotCommand("setytcookies", "Save a YouTube cookies.txt file"),
+        BotCommand("clearytcookies", "Remove saved YouTube cookies"),
     ]
     try:
         await bot.set_bot_commands(commands)

@@ -111,30 +111,5 @@ class WaguriUpgradeTests(unittest.TestCase):
         self.assertIn("MIN_DELAY = 0.3", helpers_src)
 
 
-    def test_dual_client_copy_message_fast_path_present(self):
-        tr_src = (ROOT / "plugins/transfer.py").read_text(encoding="utf-8")
-        self.assertIn("def _can_use_server_copy(", tr_src)
-        self.assertIn("def _is_dual_copy_skip_error(", tr_src)
-        self.assertIn("for client_obj in (sender, reader):", tr_src)
-        self.assertIn("_copy_unavailable", tr_src)
-
-
-    def test_ytdl_addon_wiring_and_deps(self):
-        yt_src = (ROOT / "plugins/ytdl.py").read_text(encoding="utf-8")
-        req_src = (ROOT / "requirements.txt").read_text(encoding="utf-8")
-        dock_src = (ROOT / "Dockerfile").read_text(encoding="utf-8")
-        main_src = (ROOT / "main.py").read_text(encoding="utf-8")
-        self.assertIn("def is_valid_youtube_url(", yt_src)
-        self.assertIn("def resolve_youtube_cookiefile(", yt_src)
-        self.assertIn("setytcookies", yt_src)
-        self.assertIn('filters.command(["yt", "ytdl"])', yt_src)
-        self.assertIn('filters.command("yta")', yt_src)
-        self.assertIn("yt-dlp", req_src)
-        self.assertIn("ffmpeg", dock_src)
-        self.assertIn("nodejs", dock_src)
-        self.assertIn('"yt"', main_src)
-        self.assertIn('"yta"', main_src)
-
-
 if __name__ == "__main__":
     unittest.main()

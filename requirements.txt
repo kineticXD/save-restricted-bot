@@ -4,3 +4,4 @@ Flask
 python-dotenv
 Pillow>=10.0.0
 yt-dlp[default]>=2025.11.12
+bgutil-ytdlp-pot-provider==2.0.2

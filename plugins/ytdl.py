@@ -1,373 +1,624 @@
-"""YouTube video & audio downloader addon for Waguri (/yt, /yta)."""
+"""YouTube downloader for Waguri.
+
+Commands (owner only):
+    /ytdl <YouTube URL> [best|2160p|1440p|1080p|720p|480p|360p|audio]
+    /ytstatus
+    /setytcookies  (reply to a Netscape cookies.txt document)
+    /clearytcookies
+
+The PO-token plugin talks to a local bgutil provider started by the Docker image.
+Cookies are optional; keep them in YT_COOKIES_B64 or on a persistent DATA_DIR volume.
+"""
 from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
+import hashlib
+import html
 import logging
+from importlib.metadata import PackageNotFoundError, version as package_version
 import os
+import re
 import shutil
+import socket
 import tempfile
-import time
+import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from pyrogram import Client, enums, filters
+from pyrogram import Client, filters
+from pyrogram.enums import ParseMode
 from pyrogram.types import Message
 
-from config import MAX_FILE_MB, OWNER_ID
-from plugins.helpers import get_destination, safe_execute
-from plugins.save import StatusBox, get_poster
-from plugins.transfer import (
-    FILE_LIMIT_FREE_MB,
-    FILE_LIMIT_PREMIUM_MB,
-    MB,
-    _fmt_size,
-    _is_premium,
-    _progress_cb,
-    _safe_local_name,
-    _transfer_lock,
-)
-from storage import DATA_DIR, get_preferences, record_transfer_stats
+from config import OWNER_ID
+from plugins.helpers import ensure_peer, get_destination
+
+try:
+    import yt_dlp
+except Exception:  # Keep the bot importable and explain a missing dependency in the command.
+    yt_dlp = None
 
 logger = logging.getLogger(__name__)
 
-_YOUTUBE_HOSTS = {
-    "youtube.com",
-    "www.youtube.com",
-    "m.youtube.com",
-    "music.youtube.com",
-    "youtu.be",
-    "www.youtu.be",
-}
+DATA_DIR = Path(os.environ.get("DATA_DIR", "data"))
+COOKIE_PATH = Path(os.environ.get("YT_COOKIES_FILE", str(DATA_DIR / "youtube_cookies.txt")))
+POT_PROVIDER_URL = os.environ.get("YTDL_POT_PROVIDER_URL", "http://127.0.0.1:4416").rstrip("/")
+MAX_YT_FILE_MB = max(0, int(os.environ.get("YT_MAX_FILE_MB", "0") or 0))
+DOWNLOAD_TIMEOUT = max(10, int(os.environ.get("YT_SOCKET_TIMEOUT", "25") or 25))
+
+_DOWNLOAD_LOCK = asyncio.Lock()
+_COOKIE_LOCK = threading.Lock()
 
 
-def is_valid_youtube_url(url: str) -> bool:
-    raw = str(url or "").strip()
-    if not raw:
+class YouTubeDownloadFailed(RuntimeError):
+    """Raised after all configured extraction strategies have failed."""
+
+
+def _is_netscape_cookie_text(raw: bytes) -> bool:
+    if not raw or len(raw) > 2 * 1024 * 1024:
         return False
-    if not raw.lower().startswith(("http://", "https://")):
-        raw = "https://" + raw
     try:
-        parsed = urlsplit(raw)
-    except ValueError:
+        text = raw.decode("utf-8-sig", errors="strict")
+    except UnicodeDecodeError:
         return False
-    host = (parsed.hostname or "").lower()
-    if host not in _YOUTUBE_HOSTS:
-        return False
-    return bool(parsed.path and parsed.path != "/")
+    if "# Netscape HTTP Cookie File" in text or "# HTTP Cookie File" in text:
+        return True
+    # Some exporters omit the comment header but still use Netscape's 7-column format.
+    for line in text.splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        columns = line.split("\t")
+        if len(columns) >= 7 and "youtube.com" in columns[0].lower():
+            return True
+    return False
 
 
-def _normalize_url(url: str) -> str:
-    raw = str(url or "").strip()
-    if not raw.lower().startswith(("http://", "https://")):
-        return "https://" + raw
-    return raw
+def _atomic_cookie_write(raw: bytes) -> Path:
+    if not _is_netscape_cookie_text(raw):
+        raise ValueError(
+            "The file is not a valid Netscape cookies.txt export. Export cookies in Netscape format."
+        )
+    COOKIE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = COOKIE_PATH.with_name(COOKIE_PATH.name + ".tmp")
+    tmp_path.write_bytes(raw)
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp_path, COOKIE_PATH)
+    try:
+        os.chmod(COOKIE_PATH, 0o600)
+    except OSError:
+        pass
+    return COOKIE_PATH
 
 
-def resolve_youtube_cookiefile() -> str | None:
-    """Return a path to a Netscape cookies.txt file if configured via env or /setytcookies."""
-    env_path = os.environ.get("YT_COOKIES_FILE", "").strip()
-    if env_path and os.path.isfile(env_path) and os.path.getsize(env_path) > 0:
-        return env_path
-
-    default_path = os.path.abspath(os.path.join(DATA_DIR, "youtube_cookies.txt"))
-    b64 = os.environ.get("YT_COOKIES_B64", "").strip()
-    if b64:
+def _cookie_file_from_environment() -> Path | None:
+    """Decode YT_COOKIES_B64 once per call, without ever logging cookie contents."""
+    encoded = os.environ.get("YT_COOKIES_B64", "").strip()
+    if encoded:
+        compact = re.sub(r"\s+", "", encoded)
+        compact += "=" * ((4 - len(compact) % 4) % 4)
         try:
-            os.makedirs(DATA_DIR, exist_ok=True)
-            decoded = base64.b64decode(b64)
-            if decoded:
-                with open(default_path, "wb") as f:
-                    f.write(decoded)
-                return default_path
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Could not decode YT_COOKIES_B64: %s", exc)
+            raw = base64.b64decode(compact, altchars=b"-_", validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("YT_COOKIES_B64 is not valid Base64.") from exc
+        if not _is_netscape_cookie_text(raw):
+            raise ValueError("YT_COOKIES_B64 decoded, but it is not a Netscape cookies.txt file.")
+        digest = hashlib.sha256(raw).hexdigest()
+        with _COOKIE_LOCK:
+            current_digest = None
+            try:
+                current_digest = hashlib.sha256(COOKIE_PATH.read_bytes()).hexdigest()
+            except OSError:
+                pass
+            if current_digest != digest:
+                _atomic_cookie_write(raw)
+        return COOKIE_PATH
 
-    if os.path.isfile(default_path) and os.path.getsize(default_path) > 0:
-        return default_path
+    if COOKIE_PATH.is_file():
+        try:
+            raw = COOKIE_PATH.read_bytes()
+        except OSError:
+            return None
+        if not raw:
+            return None
+        if not _is_netscape_cookie_text(raw):
+            raise ValueError("The saved cookie file is not a valid Netscape cookies.txt export.")
+        return COOKIE_PATH
     return None
 
 
-def _build_ydl_opts(tmpdir: str, audio_only: bool, has_ffmpeg: bool, progress_hook=None) -> dict:
-    outtmpl = os.path.join(tmpdir, "%(title).80s.%(ext)s")
-    opts: dict = {
-        "outtmpl": outtmpl,
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "restrictfilenames": False,
-        "writethumbnail": has_ffmpeg,
-        "remote_components": ["ejs:github"],
-    }
-    if progress_hook is not None:
-        opts["progress_hooks"] = [progress_hook]
-    cookiefile = resolve_youtube_cookiefile()
-    if cookiefile:
-        opts["cookiefile"] = cookiefile
-    proxy = os.environ.get("YT_PROXY", "").strip()
-    if proxy:
-        opts["proxy"] = proxy
-
-    if audio_only:
-        opts["format"] = "ba/b"
-        if has_ffmpeg:
-            opts["postprocessors"] = [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "192",
-                }
-            ]
-    else:
-        if has_ffmpeg:
-            opts["format"] = "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b"
-            opts["merge_output_format"] = "mp4"
-        else:
-            opts["format"] = "b[ext=mp4]/b/bv*+ba"
-    return opts
-
-
-async def _ytdl_handler(client: Client, message: Message, *, audio_only: bool) -> None:
-    parts = (message.text or "").split(maxsplit=1)
-    if len(parts) < 2 or not is_valid_youtube_url(parts[1]):
-        cmd = "/yta" if audio_only else "/yt"
-        await message.reply_text(
-            f"Usage: `{cmd} https://youtube.com/watch?v=...`",
-            parse_mode=enums.ParseMode.MARKDOWN,
-        )
-        return
-
+def _provider_is_reachable() -> bool:
     try:
-        import yt_dlp
-    except ImportError:
-        await message.reply_text(
-            "❌ `yt-dlp` is not installed yet. Add `yt-dlp` to `requirements.txt` and redeploy.",
-            parse_mode=enums.ParseMode.MARKDOWN,
-        )
-        return
+        parsed = urlsplit(POT_PROVIDER_URL)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        with socket.create_connection((host, port), timeout=1.2):
+            return True
+    except (OSError, ValueError):
+        return False
 
-    url = _normalize_url(parts[1])
+
+def _validate_youtube_url(value: str) -> str:
+    candidate = (value or "").strip().strip("<>[](){}.,;\"'")
+    if not candidate:
+        raise ValueError("Send a YouTube URL after the command.")
+    if not re.match(r"^https?://", candidate, re.IGNORECASE):
+        candidate = "https://" + candidate
     try:
-        target_chat, target_thread = await get_destination(message, OWNER_ID)
-    except LookupError:
-        target_chat = message.chat.id
-        target_thread = getattr(message, "message_thread_id", None)
-        if target_thread == 1:
-            target_thread = None
+        parsed = urlsplit(candidate)
+    except ValueError as exc:
+        raise ValueError("That URL is not valid.") from exc
+    host = (parsed.hostname or "").lower().rstrip(".")
+    allowed = (
+        host == "youtu.be"
+        or host == "youtube.com"
+        or host.endswith(".youtube.com")
+        or host == "youtube-nocookie.com"
+        or host.endswith(".youtube-nocookie.com")
+    )
+    if parsed.scheme not in {"http", "https"} or not allowed or not parsed.path:
+        raise ValueError("Only YouTube video, Shorts and youtu.be links are supported.")
+    if parsed.username or parsed.password:
+        raise ValueError("URLs containing login credentials are not accepted.")
+    return candidate
 
-    status_box = StatusBox(None, message.reply_text)
-    await status_box.update(
-        f"🎬 Fetching YouTube {'audio' if audio_only else 'video'} info...",
-        force=True,
+
+def _parse_quality(message: Message) -> tuple[str, str]:
+    command = getattr(message, "command", None) or []
+    args = [str(item).strip() for item in command[1:] if str(item).strip()]
+    if not args:
+        # Fall back to raw text for client versions which don't populate .command.
+        args = (message.text or "").split()[1:]
+    if not args:
+        raise ValueError(
+            "Usage: <code>/ytdl URL [best|1080p|720p|480p|360p|audio]</code>"
+        )
+
+    url = _validate_youtube_url(args[0])
+    quality = args[1].lower() if len(args) > 1 else "best"
+    allowed = {"best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "audio"}
+    if quality not in allowed:
+        raise ValueError("Quality must be best, 2160p, 1440p, 1080p, 720p, 480p, 360p or audio.")
+    return url, quality
+
+
+def _format_selector(quality: str) -> str:
+    if quality == "audio":
+        return "bestaudio/best"
+    if quality == "best":
+        return "bv*+ba/best"
+    height = int(quality[:-1])
+    return f"bv*[height<={height}]+ba/b[height<={height}]/best[height<={height}]/best"
+
+
+class _AttemptLogger:
+    """Forward useful yt-dlp diagnostics to Railway without dumping noisy trace logs."""
+
+    def __init__(self, attempt_label: str):
+        self.attempt_label = attempt_label
+        self.recent: list[str] = []
+
+    def _keep(self, level: str, message: object) -> None:
+        text = str(message).strip()
+        if not text:
+            return
+        self.recent.append(text[:900])
+        if len(self.recent) > 30:
+            del self.recent[:10]
+        lower = text.lower()
+        important = (
+            "po token", "[pot", "player_client", "player client", "extractor",
+            "sign in", "bot", "requested format", "page needs to be reloaded",
+            "javascript", "ejs", "403", "429", "error", "warning",
+        )
+        if level != "debug" or any(token in lower for token in important):
+            target = logger.warning if level == "warning" else logger.error if level == "error" else logger.info
+            target("[yt-dlp][%s] %s", self.attempt_label, text[:900])
+
+    def debug(self, message):
+        self._keep("debug", message)
+
+    def warning(self, message):
+        self._keep("warning", message)
+
+    def error(self, message):
+        self._keep("error", message)
+
+
+def _find_downloaded_file(info: dict, output_dir: Path) -> Path | None:
+    candidates: list[Path] = []
+    for key in ("filepath", "_filename"):
+        value = info.get(key) if isinstance(info, dict) else None
+        if value:
+            candidates.append(Path(value))
+    requested = info.get("requested_downloads", []) if isinstance(info, dict) else []
+    if isinstance(requested, list):
+        for entry in requested:
+            if isinstance(entry, dict) and entry.get("filepath"):
+                candidates.append(Path(entry["filepath"]))
+    for path in candidates:
+        if path.is_file() and not path.name.endswith((".part", ".ytdl")):
+            return path
+
+    files = [
+        path for path in output_dir.iterdir()
+        if path.is_file() and not path.name.endswith((".part", ".ytdl", ".temp"))
+    ]
+    return max(files, key=lambda item: item.stat().st_mtime) if files else None
+
+
+def _classify_failure(error: str) -> str:
+    lower = error.lower()
+    if "sign in to confirm you're not a bot" in lower or "sign in to confirm you’re not a bot" in lower:
+        return "YouTube bot-verification challenge (cookies/IP/client attestation)"
+    if "page needs to be reloaded" in lower:
+        return "YouTube requested a page reload (player-client extraction failure)"
+    if "requested format is not available" in lower or "requested format not available" in lower:
+        return "No compatible formats returned by this player client"
+    if "po token" in lower or "pot provider" in lower:
+        return "PO-token provider or attestation failure"
+    if "http error 403" in lower or "403 forbidden" in lower:
+        return "YouTube rejected the media request (403)"
+    if "http error 429" in lower or "too many requests" in lower:
+        return "YouTube rate-limited this server (429)"
+    return "yt-dlp extraction/download error"
+
+
+def _build_attempts(cookie_path: Path | None) -> list[tuple[str, Path | None, str]]:
+    attempts: list[tuple[str, Path | None, str]] = []
+    if cookie_path:
+        attempts.extend([
+            ("mweb", cookie_path, "mweb + cookies + PO token"),
+            ("web_safari", cookie_path, "web_safari + cookies + PO token"),
+            # The tv client does not use the same GVS PO-token flow. Try it only
+            # with a cookie jar, since anonymous tv results can be restricted/DRM-only.
+            ("tv", cookie_path, "tv + cookies (no GVS PO token required)"),
+        ])
+    attempts.extend([
+        ("mweb", None, "mweb without cookies + PO token"),
+        ("web_safari", None, "web_safari without cookies + PO token"),
+    ])
+    # android_vr does not require a PO token, though it has known content limitations.
+    attempts.append(("android_vr", None, "android_vr without cookies (no PO token required)"))
+    return attempts
+
+
+def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | None, progress_state: dict) -> tuple[Path, dict]:
+    if yt_dlp is None:
+        raise YouTubeDownloadFailed("yt-dlp is not installed. Rebuild the Railway Docker image.")
+
+    attempts = _build_attempts(cookie_path)
+    failures: list[str] = []
+    logger.info(
+        "Starting YouTube extraction: quality=%s cookies=%s provider=%s yt-dlp=%s attempts=%s",
+        quality,
+        bool(cookie_path),
+        "reachable" if _provider_is_reachable() else "NOT_REACHABLE",
+        getattr(getattr(yt_dlp, "version", None), "__version__", "unknown"),
+        len(attempts),
+    )
+    if not _provider_is_reachable():
+        logger.warning(
+            "bgutil PO-token provider is not reachable at %s; attempts will continue, but mweb/web_safari token requests may fail",
+            POT_PROVIDER_URL,
+        )
+
+    for index, (player_client, cookies, label) in enumerate(attempts, start=1):
+        attempt_dir = root_dir / f"attempt_{index}_{player_client}"
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        attempt_logger = _AttemptLogger(f"{index}/{len(attempts)} {label}")
+        progress_state["text"] = f"Trying YouTube player client {player_client} ({index}/{len(attempts)})..."
+        logger.info(
+            "YouTube attempt %s/%s: client=%s cookies=%s PO-token-provider=%s",
+            index, len(attempts), player_client, bool(cookies), _provider_is_reachable(),
+        )
+
+        options = {
+            "format": _format_selector(quality),
+            "outtmpl": str(attempt_dir / "%(title).100s [%(id)s].%(ext)s"),
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": False,
+            "verbose": True,
+            "logger": attempt_logger,
+            "remote_components": ["ejs:github"],
+            # yt-dlp enables Deno by default; explicitly enable Node because
+            # this container installs Node 22 and no Deno runtime.
+            "js_runtimes": {"node": {}},
+            "extractor_args": {
+                "youtube": {"player_client": [player_client]},
+                "youtubepot-bgutilhttp": {"base_url": [POT_PROVIDER_URL]},
+            },
+            "merge_output_format": "mp4" if quality != "audio" else None,
+            "socket_timeout": DOWNLOAD_TIMEOUT,
+            "retries": 2,
+            "fragment_retries": 3,
+            "extractor_retries": 2,
+            "file_access_retries": 2,
+            "continuedl": False,
+            "overwrites": True,
+            "concurrent_fragment_downloads": 4,
+            "progress_hooks": [
+                lambda data: _update_progress(progress_state, data, player_client, index, len(attempts))
+            ],
+        }
+        if cookies:
+            options["cookiefile"] = str(cookies)
+        if quality == "audio":
+            options["postprocessors"] = [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }]
+        if MAX_YT_FILE_MB:
+            options["max_filesize"] = MAX_YT_FILE_MB * 1024 * 1024
+
+        try:
+            with yt_dlp.YoutubeDL(options) as downloader:
+                info = downloader.extract_info(url, download=True)
+            if not isinstance(info, dict):
+                raise RuntimeError("yt-dlp completed without returning video metadata")
+            downloaded = _find_downloaded_file(info, attempt_dir)
+            if not downloaded:
+                raise RuntimeError("yt-dlp returned metadata, but no completed output file was found")
+            if MAX_YT_FILE_MB and downloaded.stat().st_size > MAX_YT_FILE_MB * 1024 * 1024:
+                raise RuntimeError(f"Downloaded file exceeds YT_MAX_FILE_MB={MAX_YT_FILE_MB}")
+            logger.info(
+                "YouTube attempt %s succeeded: client=%s file=%s bytes=%s",
+                index, player_client, downloaded.name, downloaded.stat().st_size,
+            )
+            return downloaded, info
+        except Exception as exc:  # noqa: BLE001 - each client is an intentional fallback attempt
+            raw_error = str(exc).strip() or type(exc).__name__
+            category = _classify_failure(raw_error)
+            short_error = raw_error.replace("\n", " ")[:700]
+            failure = f"{label}: {category}: {short_error}"
+            failures.append(failure)
+            logger.warning(
+                "YouTube attempt %s/%s FAILED: client=%s cookies=%s category=%s error=%s",
+                index, len(attempts), player_client, bool(cookies), category, short_error,
+            )
+            # Do not allow a partial file from a failed client to masquerade as success.
+            for leftover in attempt_dir.iterdir():
+                if leftover.is_file():
+                    try:
+                        leftover.unlink()
+                    except OSError:
+                        pass
+
+    diagnostic = "\n".join(f"{i}. {line}" for i, line in enumerate(failures, start=1))
+    raise YouTubeDownloadFailed(
+        "All YouTube extraction strategies failed. Check Railway logs for the per-client details.\n"
+        + diagnostic[:2600]
     )
 
-    tmpdir = tempfile.mkdtemp(prefix="waguri_yt_")
-    loop = asyncio.get_running_loop()
-    last_hook = {"ts": 0.0}
 
-    def _hook(d: dict) -> None:
-        if d.get("status") != "downloading":
-            return
-        now = time.monotonic()
-        if now - last_hook["ts"] < 3.5:
-            return
-        last_hook["ts"] = now
-        downloaded = int(d.get("downloaded_bytes") or 0)
-        total = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
-        speed = float(d.get("speed") or 0)
-        eta = d.get("eta")
-        if total > 0:
-            pct = min(100, int(downloaded * 100 / total))
-            filled = max(0, min(10, pct // 10))
-            bar = "█" * filled + "░" * (10 - filled)
-            speed_s = f"{_fmt_size(speed)}/s" if speed > 0 else "--"
-            eta_s = f"ETA {int(eta)}s" if eta is not None else "ETA --"
-            txt = f"⬇️ Downloading from YouTube\n[{bar}] {pct}%\n{_fmt_size(downloaded)} / {_fmt_size(total)} · {speed_s} · {eta_s}"
-        else:
-            txt = f"⬇️ Downloading from YouTube\n{_fmt_size(downloaded)} downloaded..."
-        asyncio.run_coroutine_threadsafe(status_box.update(txt), loop)
+def _update_progress(state: dict, data: dict, player_client: str, index: int, total: int) -> None:
+    status = data.get("status")
+    if status == "downloading":
+        percent = str(data.get("_percent_str", "")).strip()
+        speed = str(data.get("_speed_str", "")).strip()
+        eta = str(data.get("_eta_str", "")).strip()
+        state["text"] = (
+            f"Downloading with {player_client} ({index}/{total}) — {percent}"
+            + (f" · {speed}" if speed and speed != "N/A" else "")
+            + (f" · ETA {eta}" if eta and eta != "N/A" else "")
+        )
+    elif status == "finished":
+        state["text"] = f"Download complete with {player_client}; processing file..."
+
+
+def _status_command_help() -> str:
+    if yt_dlp is None:
+        version = "not installed"
+    else:
+        version = getattr(getattr(yt_dlp, "version", None), "__version__", "unknown")
+    try:
+        pot_plugin = package_version("bgutil-ytdlp-pot-provider")
+    except PackageNotFoundError:
+        pot_plugin = "missing"
+    try:
+        cookies = _cookie_file_from_environment()
+        cookie_label = "loaded" if cookies else "not configured"
+    except Exception as exc:  # noqa: BLE001
+        cookie_label = f"invalid ({type(exc).__name__})"
+    return (
+        "<b>YOUTUBE DOWNLOADER STATUS</b>\n\n"
+        f"yt-dlp: <code>{version}</code>\n"
+        f"PO-token Python plugin: <code>{pot_plugin}</code>\n"
+        f"Node.js: <code>{'available' if shutil.which('node') else 'missing'}</code>\n"
+        f"FFmpeg: <code>{'available' if shutil.which('ffmpeg') else 'missing'}</code>\n"
+        f"PO-token server ({html.escape(POT_PROVIDER_URL)}): <code>{'reachable' if _provider_is_reachable() else 'not reachable'}</code>\n"
+        f"YouTube cookies: <code>{cookie_label}</code>\n\n"
+        "Use <code>/ytdl URL [best|1080p|720p|480p|360p|audio]</code>."
+    )
+
+
+@Client.on_message(filters.command(["ytdl", "yt"]) & filters.user(OWNER_ID))
+async def youtube_download_command(client: Client, message: Message):
+    if yt_dlp is None:
+        await message.reply_text("❌ yt-dlp is missing. Rebuild the Railway Docker image after applying the updated requirements.txt.")
+        return
 
     try:
-        has_ffmpeg = bool(shutil.which("ffmpeg"))
-        ydl_opts = _build_ydl_opts(tmpdir, audio_only=audio_only, has_ffmpeg=has_ffmpeg, progress_hook=_hook)
+        url, quality = _parse_quality(message)
+    except ValueError as exc:
+        await message.reply_text(str(exc), parse_mode=ParseMode.HTML)
+        return
 
-        async with _transfer_lock:
-            def _run_download():
-                attempts = [
-                    ydl_opts,
-                    {
-                        **ydl_opts,
-                        "format": "ba/b" if audio_only else "b/bv*+ba/best",
-                        "extractor_args": {"youtube": {"player_client": ["tv", "web_safari", "mweb"]}},
-                    },
-                    {
-                        **{k: v for k, v in ydl_opts.items() if k != "cookiefile"},
-                        "format": "ba/b" if audio_only else "b/bv*+ba/best",
-                        "extractor_args": {"youtube": {"player_client": ["android_vr", "ios", "tv_embedded"]}},
-                    },
-                ]
-                last_err = None
-                for idx, attempt_opts in enumerate(attempts):
-                    opts_copy = dict(attempt_opts)
-                    if idx > 0:
-                        opts_copy.pop("merge_output_format", None)
-                    try:
-                        with yt_dlp.YoutubeDL(opts_copy) as ydl:
-                            return ydl.extract_info(url, download=True)
-                    except yt_dlp.utils.DownloadError as err:
-                        last_err = err
-                        msg = str(err)
-                        if any(tok in msg for tok in ("Requested format is not available", "Sign in to confirm", "The page needs to be reloaded", "HTTP Error 403")):
-                            logger.warning("yt-dlp attempt %s failed (%s); trying next client", idx + 1, msg[:120])
-                            continue
-                        raise
-                raise last_err
+    try:
+        target_chat, thread_id = await get_destination(message, OWNER_ID)
+    except LookupError as exc:
+        await message.reply_text(f"🎯 {exc}")
+        return
 
-            info = await asyncio.to_thread(_run_download)
-            if not info:
-                raise RuntimeError("Could not extract media from this YouTube link.")
+    if not await ensure_peer(client, target_chat):
+        await message.reply_text(
+            "❌ The bot cannot access the configured destination. Add it to that group as a regular member, then retry."
+        )
+        return
 
-            # Find downloaded media file (exclude thumbnail files)
-            media_files = [
-                f for f in Path(tmpdir).iterdir()
-                if f.is_file() and f.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp", ".part", ".ytdl"}
-            ]
-            if not media_files:
-                raise RuntimeError("Download finished, but no output media file was found.")
-            media_path = max(media_files, key=lambda p: p.stat().st_size)
-            file_size = media_path.stat().st_size
+    if _DOWNLOAD_LOCK.locked():
+        await message.reply_text("⏳ Another YouTube download is already running. Try again when it finishes.")
+        return
 
-            poster = get_poster(client)
-            premium = await _is_premium(poster)
-            limit_mb = FILE_LIMIT_PREMIUM_MB if premium else FILE_LIMIT_FREE_MB
-            if MAX_FILE_MB:
-                limit_mb = min(limit_mb, MAX_FILE_MB)
-            if file_size > limit_mb * MB:
-                raise RuntimeError(
-                    f"Downloaded file is {_fmt_size(file_size)}, which exceeds your {limit_mb} MB upload limit."
-                )
+    status = await message.reply_text("🔎 Checking the YouTube link and preparing extraction...")
+    temp_root = Path(tempfile.mkdtemp(prefix="waguri-ytdl-", dir="/tmp"))
+    progress_state = {"text": "Starting yt-dlp..."}
+    try:
+        cookie_path = _cookie_file_from_environment()
+        if cookie_path:
+            logger.info("YouTube cookies loaded from %s (file contents are not logged)", cookie_path)
+        else:
+            logger.info("No YouTube cookies configured; proceeding with anonymous client attempts")
 
-            title = str(info.get("title") or media_path.stem).strip()
-            duration = int(info.get("duration") or 0)
-            uploader = str(info.get("uploader") or info.get("channel") or "").strip()
-            width = int(info.get("width") or 0)
-            height = int(info.get("height") or 0)
-
-            thumb_candidates = [
-                f for f in Path(tmpdir).iterdir()
-                if f.is_file() and f.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
-            ]
-            thumb_path = str(thumb_candidates[0]) if thumb_candidates else None
-            if thumb_path and os.path.getsize(thumb_path) > 200 * 1024:
-                thumb_path = None
-
-            async def _on_upload_stage(txt: str) -> None:
-                await status_box.update(txt)
-
-            await status_box.update(f"⬆️ Uploading {title} ({_fmt_size(file_size)})...", force=True)
-            prog = _progress_cb(_on_upload_stage, "⬆️ Uploading to Telegram")
-
-            if audio_only:
-                kwargs = {
-                    "chat_id": target_chat,
-                    "audio": str(media_path),
-                    "caption": f"🎵 {title}",
-                    "title": title[:64],
-                    "performer": uploader[:64] if uploader else None,
-                    "duration": duration,
-                    "file_name": _safe_local_name(f"{title}{media_path.suffix}") or media_path.name,
-                    "message_thread_id": target_thread,
-                    "parse_mode": enums.ParseMode.DISABLED,
-                }
-                if thumb_path:
-                    kwargs["thumb"] = thumb_path
-                if prog:
-                    kwargs["progress"] = prog
-                await safe_execute(poster.send_audio, **{k: v for k, v in kwargs.items() if v is not None})
-            else:
-                kwargs = {
-                    "chat_id": target_chat,
-                    "video": str(media_path),
-                    "caption": f"🎬 {title}",
-                    "duration": duration,
-                    "width": width,
-                    "height": height,
-                    "supports_streaming": True,
-                    "file_name": _safe_local_name(f"{title}{media_path.suffix}") or media_path.name,
-                    "message_thread_id": target_thread,
-                    "parse_mode": enums.ParseMode.DISABLED,
-                }
-                if thumb_path:
-                    kwargs["thumb"] = thumb_path
-                if prog:
-                    kwargs["progress"] = prog
-                await safe_execute(poster.send_video, **{k: v for k, v in kwargs.items() if v is not None})
-
-            record_transfer_stats(int(OWNER_ID), files=1, bytes_transferred=file_size)
-            await status_box.update(f"✅ Uploaded: {title} ({_fmt_size(file_size)})", force=True)
-
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("YouTube download/upload failed")
-        err_text = str(exc)
-        if any(tok in err_text.lower() for tok in ("sign in to confirm", "cookies", "page needs to be reloaded")):
-            err_text += (
-                "\n\n💡 Datacenter IPs trigger YouTube bot checks. "
-                "Export your YouTube cookies.txt and either reply to it with /setytcookies "
-                "or set YT_COOKIES_B64 in your environment variables."
+        async with _DOWNLOAD_LOCK:
+            download_task = asyncio.create_task(
+                asyncio.to_thread(_download_sync, url, quality, temp_root, cookie_path, progress_state)
             )
-        await status_box.update(f"❌ YouTube transfer failed: {err_text}", force=True)
+            last_status = ""
+            while not download_task.done():
+                await asyncio.sleep(3)
+                latest = progress_state.get("text", "")
+                if latest and latest != last_status:
+                    last_status = latest
+                    try:
+                        await status.edit_text(f"⏬ {latest}")
+                    except Exception:
+                        logger.debug("Could not update YouTube progress message", exc_info=True)
+            downloaded, info = await download_task
+
+        file_size = downloaded.stat().st_size
+        title = str(info.get("title") or downloaded.stem)
+        caption = title[:1024]
+        safe_title = html.escape(title[:180])
+        await status.edit_text(
+            f"📤 Download complete: <b>{safe_title}</b>\n"
+            f"Size: <code>{file_size / (1024 * 1024):.1f} MB</code>\n"
+            "Uploading to your configured destination...",
+            parse_mode=ParseMode.HTML,
+        )
+
+        common = {
+            "chat_id": target_chat,
+            "caption": caption,
+            "parse_mode": ParseMode.DISABLED,
+            "message_thread_id": thread_id,
+        }
+        suffix = downloaded.suffix.lower()
+        if quality == "audio" or suffix in {".mp3", ".m4a", ".opus"}:
+            await client.send_audio(
+                audio=str(downloaded),
+                title=title[:64],
+                duration=int(info.get("duration") or 0),
+                **common,
+            )
+        elif suffix == ".mp4":
+            await client.send_video(
+                video=str(downloaded),
+                duration=int(info.get("duration") or 0),
+                width=int(info.get("width") or 0) or None,
+                height=int(info.get("height") or 0) or None,
+                supports_streaming=True,
+                **common,
+            )
+        else:
+            await client.send_document(document=str(downloaded), **common)
+
+        await status.edit_text(
+            f"✅ <b>YouTube download uploaded.</b>\n"
+            f"Title: {safe_title}\n"
+            f"Size: <code>{file_size / (1024 * 1024):.1f} MB</code>",
+            parse_mode=ParseMode.HTML,
+        )
+    except YouTubeDownloadFailed as exc:
+        logger.error("YouTube download exhausted all attempts: %s", str(exc)[:2600])
+        await status.edit_text(
+            f"❌ <b>YouTube download failed.</b>\n<code>{html.escape(str(exc)[:700])}</code>\n"
+            "Full per-client diagnostics are in Railway Deploy Logs.",
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("/ytdl command failed")
+        await status.edit_text(
+            f"❌ <b>YouTube download/upload failed:</b> <code>{html.escape(str(exc)[:700])}</code>",
+            parse_mode=ParseMode.HTML,
+        )
     finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
+        shutil.rmtree(temp_root, ignore_errors=True)
 
 
-@Client.on_message(filters.command(["yt", "ytdl"]) & filters.user(OWNER_ID))
-async def yt_video_command(client: Client, message: Message):
-    await _ytdl_handler(client, message, audio_only=False)
-
-
-@Client.on_message(filters.command("yta") & filters.user(OWNER_ID))
-async def yt_audio_command(client: Client, message: Message):
-    await _ytdl_handler(client, message, audio_only=True)
+@Client.on_message(filters.command("ytstatus") & filters.user(OWNER_ID))
+async def youtube_status_command(client: Client, message: Message):
+    await message.reply_text(_status_command_help(), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
 
 @Client.on_message(filters.command("setytcookies") & filters.user(OWNER_ID))
-async def set_yt_cookies_command(client: Client, message: Message):
-    reply = getattr(message, "reply_to_message", None)
-    doc = getattr(reply, "document", None) if reply else None
-    if doc is None:
+async def set_youtube_cookies_command(client: Client, message: Message):
+    # Cookie jars contain reusable account credentials. Only accept uploads in
+    # the owner's private chat so they are not exposed in a group history.
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    if int(chat_id or 0) != int(OWNER_ID):
+        await message.reply_text("For security, send the cookies.txt file directly to this bot in a private chat.")
+        return
+
+    source = getattr(message, "reply_to_message", None)
+    document = getattr(source, "document", None) if source else None
+    if not document:
         await message.reply_text(
-            "Reply to your exported `cookies.txt` file with `/setytcookies`.",
-            parse_mode=enums.ParseMode.MARKDOWN,
+            "Reply to a <code>cookies.txt</code> Netscape-format document with <code>/setytcookies</code>.\n"
+            "For persistence across redeploys, set <code>YT_COOKIES_B64</code> in Railway instead.",
+            parse_mode=ParseMode.HTML,
         )
         return
-    os.makedirs(DATA_DIR, exist_ok=True)
-    dest = os.path.abspath(os.path.join(DATA_DIR, "youtube_cookies.txt"))
-    downloaded = await client.download_media(reply, file_name=dest)
-    if not downloaded or not os.path.isfile(downloaded) or os.path.getsize(downloaded) == 0:
-        await message.reply_text("❌ Failed to save cookies file.")
+    if int(getattr(document, "file_size", 0) or 0) > 2 * 1024 * 1024:
+        await message.reply_text("❌ Cookie files larger than 2 MB are rejected.")
         return
-    if os.path.abspath(downloaded) != dest:
-        shutil.move(downloaded, dest)
-    content = Path(dest).read_text(encoding="utf-8", errors="ignore")
-    yt_lines = [ln for ln in content.splitlines() if ln.strip() and not ln.startswith("#") and "youtube.com" in ln]
-    if not yt_lines:
-        await message.reply_text(
-            "⚠️ File saved, but no `youtube.com` Netscape cookie rows were found inside. "
-            "Make sure you exported in **Netscape (`cookies.txt`)** format while signed in to `youtube.com`.",
-            parse_mode=enums.ParseMode.MARKDOWN,
+
+    status = await message.reply_text("⏳ Validating and saving the cookie file...")
+    temp_name = None
+    try:
+        temp_dir = Path(tempfile.mkdtemp(prefix="waguri-youtube-cookies-", dir="/tmp"))
+        temp_path = temp_dir / "incoming_cookies.txt"
+        temp_name = temp_dir
+        downloaded = await client.download_media(source, file_name=str(temp_path))
+        if not downloaded or not Path(downloaded).is_file():
+            raise RuntimeError("Telegram did not return the cookie file.")
+        raw = Path(downloaded).read_bytes()
+        if not _is_netscape_cookie_text(raw):
+            raise ValueError("Invalid format. Export cookies as Netscape cookies.txt, not JSON or HTML.")
+        _atomic_cookie_write(raw)
+        # In-process uploaded cookies supersede the environment value for this run.
+        os.environ.pop("YT_COOKIES_B64", None)
+        await status.edit_text(
+            "✅ YouTube cookies saved locally.\n"
+            "The cookie file is stored with mode 600. For persistence across Railway redeploys, mount a volume at DATA_DIR or set YT_COOKIES_B64 in Railway Variables."
         )
-        return
-    await message.reply_text(
-        f"✅ YouTube `cookies.txt` saved ({len(yt_lines)} YouTube cookie entries). Try `/yt <link>` again.",
-        parse_mode=enums.ParseMode.MARKDOWN,
-    )
+        logger.info("YouTube cookies updated through /setytcookies; cookie contents were not logged")
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Could not save YouTube cookies")
+        await status.edit_text(f"❌ Could not save cookies: {str(exc)[:700]}")
+    finally:
+        if temp_name:
+            shutil.rmtree(temp_name, ignore_errors=True)
 
 
 @Client.on_message(filters.command("clearytcookies") & filters.user(OWNER_ID))
-async def clear_yt_cookies_command(client: Client, message: Message):
-    dest = os.path.abspath(os.path.join(DATA_DIR, "youtube_cookies.txt"))
-    if os.path.isfile(dest):
-        os.remove(dest)
-        await message.reply_text("🗑 Saved YouTube `cookies.txt` removed.", parse_mode=enums.ParseMode.MARKDOWN)
-    else:
-        await message.reply_text("No saved YouTube `cookies.txt` found.")
+async def clear_youtube_cookies_command(client: Client, message: Message):
+    os.environ.pop("YT_COOKIES_B64", None)
+    removed = False
+    try:
+        if COOKIE_PATH.is_file():
+            COOKIE_PATH.unlink()
+            removed = True
+    except OSError:
+        logger.exception("Could not remove YouTube cookie file")
+        await message.reply_text("❌ Could not remove the local cookie file. Check Railway volume permissions.")
+        return
+    await message.reply_text(
+        ("✅ Local YouTube cookies removed." if removed else "No local YouTube cookie file was present.")
+        + "\nTo disable environment-provided cookies after a restart, also remove YT_COOKIES_B64 from Railway Variables."
+    )
