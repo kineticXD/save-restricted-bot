@@ -192,9 +192,20 @@ async def _ytdl_handler(client: Client, message: Message, *, audio_only: bool) -
 
         async with _transfer_lock:
             def _run_download():
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(url, download=True)
-                    return info
+                try:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        return ydl.extract_info(url, download=True)
+                except yt_dlp.utils.DownloadError as first_err:
+                    if "Requested format is not available" not in str(first_err):
+                        raise
+                    fallback_opts = dict(ydl_opts)
+                    fallback_opts["format"] = "ba/b" if audio_only else "b/bv*+ba/best"
+                    fallback_opts["extractor_args"] = {
+                        "youtube": {"player_client": ["android_vr", "ios", "mweb"]}
+                    }
+                    fallback_opts.pop("merge_output_format", None)
+                    with yt_dlp.YoutubeDL(fallback_opts) as ydl:
+                        return ydl.extract_info(url, download=True)
 
             info = await asyncio.to_thread(_run_download)
             if not info:

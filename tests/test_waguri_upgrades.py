@@ -131,6 +131,7 @@ class WaguriUpgradeTests(unittest.TestCase):
         self.assertIn('filters.command("yta")', yt_src)
         self.assertIn("yt-dlp", req_src)
         self.assertIn("ffmpeg", dock_src)
+        self.assertIn("nodejs", dock_src)
         self.assertIn('"yt"', main_src)
         self.assertIn('"yta"', main_src)
 
