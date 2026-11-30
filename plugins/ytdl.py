@@ -217,7 +217,7 @@ async def _ytdl_handler(client: Client, message: Message, *, audio_only: bool) -
                     except yt_dlp.utils.DownloadError as err:
                         last_err = err
                         msg = str(err)
-                        if "Requested format is not available" in msg or "Sign in to confirm" in msg:
+                        if any(tok in msg for tok in ("Requested format is not available", "Sign in to confirm", "The page needs to be reloaded", "HTTP Error 403")):
                             logger.warning("yt-dlp attempt %s failed (%s); trying next client", idx + 1, msg[:120])
                             continue
                         raise
@@ -309,7 +309,7 @@ async def _ytdl_handler(client: Client, message: Message, *, audio_only: bool) -
     except Exception as exc:  # noqa: BLE001
         logger.exception("YouTube download/upload failed")
         err_text = str(exc)
-        if "Sign in to confirm" in err_text or "cookies" in err_text.lower():
+        if any(tok in err_text.lower() for tok in ("sign in to confirm", "cookies", "page needs to be reloaded")):
             err_text += (
                 "\n\n💡 Datacenter IPs trigger YouTube bot checks. "
                 "Export your YouTube cookies.txt and either reply to it with /setytcookies "
