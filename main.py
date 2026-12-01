@@ -1,70 +1,60 @@
 print("BOOTING APP...", flush=True)
 
-import os
-import sys
 import asyncio
 import inspect
+import json
 import logging
+import os
+import signal
+import sys
 from threading import Thread
 
-from flask import Flask, jsonify
+import uvicorn
 from pyrogram import Client, idle
-from pyrogram.types import BotCommand
 from pyrogram.errors import FloodWait
+from pyrogram.types import BotCommand
 
-from config import API_ID, API_HASH, BOT_TOKEN, SESSION_STRING, OWNER_ID
+from app.web import create_web_app
+from config import API_HASH, API_ID, BOT_TOKEN, LOG_FORMAT, OWNER_ID, SESSION_STRING
+from plugins.helpers import RingBufferHandler
 from storage import init_storage
 
-logging.basicConfig(
-    level=logging.INFO,
-    stream=sys.stdout,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-)
-logger = logging.getLogger("main")
-logging.getLogger("pyrogram").setLevel(logging.WARNING)
-
-# Updated by the Telegram startup loop; the HTTP process can remain healthy
-# while Telegram is waiting out a server-imposed FloodWait.
 BOT_STATE = "starting"
 
-# ---------------- tiny web server (Railway health / keep-alive) ----------------
-app = Flask(__name__)
+
+class _JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return json.dumps({
+            "ts": self.formatTime(record),
+            "level": record.levelname,
+            "logger": record.name,
+            "msg": record.getMessage(),
+        })
 
 
-@app.route("/")
-def home():
-    state = BOT_STATE
-    ready = state == "running"
-    return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Waguri</title><style>
-:root{{color-scheme:dark}}*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;display:grid;place-items:center;
-font:16px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;color:#e5e7eb;background:radial-gradient(circle at 15% 15%,#1e3a8a 0,transparent 36%),#0b1020}}
-main{{width:min(560px,calc(100% - 32px));padding:32px;border:1px solid #334155;border-radius:24px;background:#111827dd;
-box-shadow:0 24px 80px #0008}} .tag{{display:inline-block;padding:6px 11px;border:1px solid {'#166534' if ready else '#92400e'};border-radius:999px;color:{'#86efac' if ready else '#fcd34d'};font-size:13px}}
-h1{{font-size:30px;margin:18px 0 6px}}p{{color:#aab6c8}}.line{{height:1px;background:#263449;margin:22px 0}}.small{{font-size:13px;color:#8290a5}}
-</style></head><body><main><span class="tag">● {'TELEGRAM BOT READY' if ready else 'PROCESS ONLINE · TELEGRAM STARTING'}</span><h1>Waguri</h1>
-<p>Telegram state: <b>{state}</b>. Open your Telegram bot and use <b>/menu</b> when the bot is ready.</p>
-<div class="line"></div><div class="small">Transfers follow Telegram chat permissions. During a FloodWait, this service waits for Telegram's retry window instead of repeatedly restarting.</div>
-</main></body></html>"""
+def _configure_logging() -> None:
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    stream = logging.StreamHandler(sys.stdout)
+    ring = RingBufferHandler()
+    fmt = _JsonFormatter() if LOG_FORMAT == "json" else logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+    stream.setFormatter(fmt)
+    ring.setFormatter(fmt)
+    root.handlers = [stream, ring]
+    logging.getLogger("pyrogram").setLevel(logging.WARNING)
 
 
-@app.route("/health")
-def health():
-    return jsonify({
-        "ok": True,
-        "service": "waguri",
-        "telegram_state": BOT_STATE,
-        "bot_ready": BOT_STATE == "running",
-    })
+_configure_logging()
+logger = logging.getLogger("main")
+
+web_app = create_web_app(lambda: BOT_STATE)
 
 
-def run_flask():
+def run_web_server() -> None:
     port = int(os.environ.get("PORT", 8080))
-    app.run(host="0.0.0.0", port=port, use_reloader=False)
+    uvicorn.run(web_app, host="0.0.0.0", port=port, log_level="warning")
 
 
-# ---------------- config check ----------------
 def check_config():
     missing = [
         name
@@ -82,11 +72,7 @@ def check_config():
         sys.exit(1)
 
 
-# ---------------- client lifecycle ----------------
 def create_clients():
-    # The bot's auth key is persisted as SaveBot.session. Mount DATA_DIR (or
-    # SESSION_DIR) as a Railway volume so normal restarts reuse this login and
-    # do not repeatedly call auth.ImportBotAuthorization.
     session_dir = os.environ.get("SESSION_DIR") or os.environ.get("DATA_DIR", "data")
     os.makedirs(session_dir, exist_ok=True)
 
@@ -112,21 +98,13 @@ def create_clients():
         workdir=session_dir,
         **perf,
     )
-    # SaveUser is an on-demand source reader, not an update handler. Disable
-    # update delivery when this Kurigram/Pyrogram-compatible version supports it.
-    # Signature-checking keeps this compatible with versions lacking no_updates.
     user_options = dict(perf)
     try:
         if "no_updates" in inspect.signature(Client.__init__).parameters:
             user_options["no_updates"] = True
             logger.info("SaveUser: no_updates=True (update delivery disabled)")
-        else:
-            logger.warning(
-                "SaveUser: this client version does not expose no_updates; "
-                "update delivery remains enabled"
-            )
     except (TypeError, ValueError):
-        logger.warning("Could not inspect Client signature; leaving SaveUser update setting unchanged")
+        pass
 
     userbot = Client(
         "SaveUser",
@@ -137,14 +115,12 @@ def create_clients():
         **user_options,
     )
 
-    # The bot account posts; the signed-in user session only reads source chats.
     bot.userbot = userbot
     bot.poster = bot
     return bot, userbot
 
 
 async def register_bot_commands(bot):
-    """Register the complete Bot menu command list through Telegram's Bot API."""
     commands = [
         BotCommand("start", "Open Waguri dashboard"),
         BotCommand("menu", "Open the control panel"),
@@ -169,6 +145,8 @@ async def register_bot_commands(bot):
         BotCommand("stats", "Show transfer and safety status"),
         BotCommand("pause", "Pause the active batch"),
         BotCommand("resume", "Resume a paused or interrupted batch"),
+        BotCommand("queue", "View queued batch jobs"),
+        BotCommand("clearqueue", "Clear queued batch jobs"),
         BotCommand("setfilter", "Filter media types for batches"),
         BotCommand("resetguard", "Reset the FloodWait safety circuit"),
         BotCommand("cancel", "Cancel the active batch"),
@@ -176,12 +154,15 @@ async def register_bot_commands(bot):
         BotCommand("ytstatus", "Check YouTube downloader readiness"),
         BotCommand("setytcookies", "Save a YouTube cookies.txt file"),
         BotCommand("clearytcookies", "Remove saved YouTube cookies"),
+        BotCommand("logs", "Download recent bot logs (owner)"),
+        BotCommand("allowuser", "Authorize an extra user (owner)"),
+        BotCommand("revokeuser", "Revoke an extra user (owner)"),
     ]
     try:
         await bot.set_bot_commands(commands)
         logger.info("Registered %s Bot menu commands", len(commands))
     except Exception:
-        logger.exception("Could not register Bot menu commands; use the BotFather list in README")
+        logger.exception("Could not register Bot menu commands")
 
 
 async def stop_client(client, name):
@@ -192,9 +173,25 @@ async def stop_client(client, name):
         logger.warning("Error while stopping %s client: %s", name, exc)
 
 
-# ---------------- main ----------------
+def _signal_active_batches_to_pause() -> None:
+    try:
+        from plugins.save import active_jobs
+
+        for ev in list(active_jobs.values()):
+            ev.set()
+    except Exception:
+        pass
+
+
 async def main():
     global BOT_STATE
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _signal_active_batches_to_pause)
+        except NotImplementedError:
+            pass
 
     while True:
         bot, userbot = create_clients()
@@ -219,31 +216,21 @@ async def main():
             break
 
         except FloodWait as exc:
-            # Telegram explicitly tells clients how many seconds to wait.
-            # Keep this process alive and wait once rather than exiting into a
-            # Railway restart loop that repeatedly attempts bot authorization.
             flood_wait_seconds = max(1, int(getattr(exc, "value", 1)))
             BOT_STATE = "waiting_for_floodwait"
-            logger.error(
-                "Telegram rate-limited client startup. Required wait: %s seconds (%.1f minutes).",
-                flood_wait_seconds,
-                flood_wait_seconds / 60,
-            )
-            logger.error(
-                "No new login attempt will be made until the full wait has elapsed. "
-                "Do not manually restart or scale this service during the wait."
-            )
+            logger.error("Telegram rate-limited client startup. Required wait: %s seconds.", flood_wait_seconds)
 
         finally:
             if flood_wait_seconds is None:
                 BOT_STATE = "stopping"
+            _signal_active_batches_to_pause()
             await stop_client(bot, "bot")
             await stop_client(userbot, "user")
 
         if flood_wait_seconds is None:
             break
 
-        wait_seconds = flood_wait_seconds + 10  # small safety margin
+        wait_seconds = flood_wait_seconds + 10
         logger.warning("Waiting %s seconds before one controlled startup retry...", wait_seconds)
         await asyncio.sleep(wait_seconds)
 
@@ -252,7 +239,7 @@ if __name__ == "__main__":
     check_config()
     init_storage()
     print("STARTING THREADS...", flush=True)
-    Thread(target=run_flask, daemon=True).start()
+    Thread(target=run_web_server, daemon=True).start()
     try:
         asyncio.run(main())
     except Exception:

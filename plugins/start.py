@@ -4,7 +4,7 @@ from html import escape
 from pyrogram import Client, filters, enums
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message
 
-from config import OWNER_ID
+from plugins.helpers import authorized_filter, get_actor_id
 from storage import get_target
 
 logger = logging.getLogger(__name__)
@@ -55,17 +55,17 @@ def dashboard_text(owner_id: int):
     )
 
 
-@Client.on_message(filters.command(["start", "menu"]) & filters.user(OWNER_ID))
+@Client.on_message(filters.command(["start", "menu"]) & authorized_filter())
 async def start_handler(client: Client, message: Message):
     logger.info("Dashboard opened by owner id=%s", message.from_user.id)
     await message.reply_text(
-        dashboard_text(OWNER_ID),
+        dashboard_text(get_actor_id(message)),
         reply_markup=dashboard_keyboard(),
         parse_mode=enums.ParseMode.HTML,
     )
 
 
-@Client.on_message(filters.command("help") & filters.user(OWNER_ID))
+@Client.on_message(filters.command("help") & authorized_filter())
 async def help_handler(client: Client, message: Message):
     text = (
         "<b>WAGURI COMMANDS</b>\n\n"

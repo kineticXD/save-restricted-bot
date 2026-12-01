@@ -1,16 +1,18 @@
-
-import re
-import random
 import asyncio
 import logging
+import random
+import re
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from urllib.parse import urlsplit, parse_qs, unquote
+from urllib.parse import parse_qs, unquote, urlsplit
 
-from pyrogram.errors import FloodWait, PeerIdInvalid, ChannelInvalid, ChannelPrivate
+from pyrogram import filters
+from pyrogram.errors import ChannelInvalid, ChannelPrivate, FloodWait, PeerIdInvalid
 from pyrogram.types import Message
 
-from storage import get_target
+from config import ALLOWED_USER_IDS, MAX_FLOOD_SLEEP, OWNER_ID
+from storage import get_target, list_allowed_users, load_guard_state, save_guard_state
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +22,46 @@ MAX_DELAY = 0.8
 FLOOD_MULTIPLIER = 1.3
 MAX_FLOODS_PER_DAY = 3
 
+_LOG_BUFFER: deque[str] = deque(maxlen=250)
+
+
+class RingBufferHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            _LOG_BUFFER.append(self.format(record))
+        except Exception:
+            pass
+
+
+def get_recent_logs(lines: int = 80) -> str:
+    return "\n".join(list(_LOG_BUFFER)[-max(1, lines):]) or "(no logs recorded yet)"
+
+
+def is_authorized_user(user_id: int | None) -> bool:
+    if not user_id:
+        return False
+    uid = int(user_id)
+    if uid == int(OWNER_ID) or uid in ALLOWED_USER_IDS:
+        return True
+    try:
+        return uid in set(list_allowed_users())
+    except Exception:
+        return False
+
+
+def authorized_filter():
+    async def _check(_flt, _client, update):
+        user = getattr(update, "from_user", None)
+        return is_authorized_user(getattr(user, "id", None))
+
+    return filters.create(_check, name="AuthorizedUserFilter")
+
+
+def get_actor_id(message_or_query) -> int:
+    user = getattr(message_or_query, "from_user", None)
+    uid = getattr(user, "id", None)
+    return int(uid) if uid else int(OWNER_ID)
+
 
 class SafetyGuard:
     def __init__(self):
@@ -27,33 +69,75 @@ class SafetyGuard:
         self.flood_reset_time = datetime.now()
         self.circuit_open = False
         self.circuit_until = None
+        self.delay_multiplier = 1.0
+        self._loaded = False
 
-    def record_flood(self):
+    def _ensure_loaded(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        try:
+            state = load_guard_state()
+            if state:
+                self.flood_count = int(state.get("flood_count", 0) or 0)
+                if state.get("flood_reset_ts"):
+                    self.flood_reset_time = datetime.fromtimestamp(float(state["flood_reset_ts"]))
+                self.circuit_open = bool(state.get("circuit_open", 0))
+                if state.get("circuit_until_ts"):
+                    self.circuit_until = datetime.fromtimestamp(float(state["circuit_until_ts"]))
+        except Exception:
+            pass
+
+    def _persist(self) -> None:
+        try:
+            save_guard_state(
+                self.flood_count,
+                self.flood_reset_time.timestamp(),
+                self.circuit_open,
+                self.circuit_until.timestamp() if self.circuit_until else None,
+            )
+        except Exception:
+            pass
+
+    def record_flood(self, force_trip: bool = False):
+        self._ensure_loaded()
         if datetime.now() > self.flood_reset_time + timedelta(hours=24):
             self.flood_count = 0
             self.flood_reset_time = datetime.now()
         self.flood_count += 1
-        if self.flood_count >= MAX_FLOODS_PER_DAY:
+        self.delay_multiplier = min(4.0, self.delay_multiplier * 1.5)
+        if force_trip or self.flood_count >= MAX_FLOODS_PER_DAY:
             self.circuit_open = True
             self.circuit_until = datetime.now() + timedelta(hours=6)
             logger.critical("Circuit breaker OPEN. Pausing sending for 6 hours.")
+        self._persist()
+
+    def record_success(self) -> None:
+        if self.delay_multiplier > 1.0:
+            self.delay_multiplier = max(1.0, self.delay_multiplier * 0.95)
 
     def check_circuit(self):
+        self._ensure_loaded()
         if self.circuit_open:
             if self.circuit_until and datetime.now() > self.circuit_until:
                 self.circuit_open = False
                 self.flood_count = 0
                 self.circuit_until = None
+                self.delay_multiplier = 1.0
+                self._persist()
                 logger.info("Circuit breaker RESET.")
             else:
                 return False
         return True
 
     def reset(self) -> None:
+        self._loaded = True
         self.circuit_open = False
         self.flood_count = 0
         self.circuit_until = None
+        self.delay_multiplier = 1.0
         self.flood_reset_time = datetime.now()
+        self._persist()
         logger.info("Safety circuit manually RESET.")
 
 
@@ -61,24 +145,32 @@ guard = SafetyGuard()
 
 
 async def safe_delay():
-    await asyncio.sleep(random.uniform(MIN_DELAY, MAX_DELAY))
+    await asyncio.sleep(random.uniform(MIN_DELAY, MAX_DELAY) * guard.delay_multiplier)
 
 
 async def safe_execute(func, *args, **kwargs):
-    """Wrap Telegram API calls with FloodWait compliance and a circuit breaker."""
+    """Wrap Telegram API calls with FloodWait compliance, sleep cap, and a circuit breaker."""
     if not guard.check_circuit():
         raise RuntimeError("Safety circuit is open. Please wait before sending again.")
 
     for attempt in range(3):
         try:
             result = await func(*args, **kwargs)
+            guard.record_success()
             await safe_delay()
             return result
         except FloodWait as e:
-            wait_time = e.value * FLOOD_MULTIPLIER
+            wait_time = float(e.value) * FLOOD_MULTIPLIER
+            if wait_time > MAX_FLOOD_SLEEP:
+                guard.record_flood(force_trip=True)
+                raise RuntimeError(
+                    f"Telegram FloodWait ({e.value}s) exceeds MAX_FLOOD_SLEEP ({MAX_FLOOD_SLEEP}s). Safety circuit opened."
+                ) from e
             logger.warning("FloodWait: sleeping for %ss (attempt %s)", wait_time, attempt + 1)
             await asyncio.sleep(wait_time)
             guard.record_flood()
+            if not guard.check_circuit():
+                raise RuntimeError("Safety circuit opened after repeated FloodWait.") from e
     raise RuntimeError("Telegram rate-limit retry failed. Try again later.")
 
 
@@ -90,24 +182,13 @@ class TelegramMessageRef:
 
 
 def parse_telegram_message_link(link: str) -> TelegramMessageRef | None:
-    """Parse public/private Telegram message links, including forum-topic links.
-
-    Supported examples:
-      https://t.me/channel_name/123
-      https://t.me/channel_name/456/123       (topic 456, message 123)
-      https://t.me/c/123456789/123
-      https://t.me/c/123456789/456/123        (topic 456, message 123)
-      https://t.me/c/123456789/123?thread=456
-    """
     if not link:
         return None
-
     candidate = str(link).strip().strip("<>[](){}.,;\"'")
     if not candidate:
         return None
     if not re.match(r"^https?://", candidate, re.IGNORECASE):
         candidate = "https://" + candidate
-
     try:
         parsed = urlsplit(candidate)
     except ValueError:
@@ -121,15 +202,12 @@ def parse_telegram_message_link(link: str) -> TelegramMessageRef | None:
     if not parts:
         return None
 
-    is_private_link = parts[0].lower() == "c"
-    if is_private_link:
+    if parts[0].lower() == "c":
         if len(parts) < 3 or not parts[1].isdigit():
             return None
-        internal_id = parts[1]
-        chat_id: int | str = int(f"-100{internal_id}")
+        chat_id: int | str = int(f"-100{parts[1]}")
         tail = parts[2:]
     else:
-        # The /s/ path is the public-preview form of a channel link.
         if parts[0].lower() == "s":
             parts = parts[1:]
         if len(parts) < 2:
@@ -142,16 +220,12 @@ def parse_telegram_message_link(link: str) -> TelegramMessageRef | None:
 
     if not tail or not tail[-1].isdigit():
         return None
-
     message_id = int(tail[-1])
     if message_id <= 0:
         return None
 
     topic_id = None
     query = parse_qs(parsed.query)
-
-    # Topic links normally have /<topic_id>/<message_id>; Telegram also
-    # occasionally shares a message URL with ?thread=<topic_id>.
     if len(tail) >= 2 and tail[-2].isdigit():
         topic_id = int(tail[-2])
     for key in ("thread", "topic", "topic_id", "thread_id"):
@@ -164,7 +238,6 @@ def parse_telegram_message_link(link: str) -> TelegramMessageRef | None:
 
 
 def extract_chat_and_msg_id(link: str):
-    """Backward-compatible two-value parser used by older plugin code."""
     parsed = parse_telegram_message_link(link)
     if not parsed:
         return None, None
@@ -172,10 +245,8 @@ def extract_chat_and_msg_id(link: str):
 
 
 def get_message_topic_id(message) -> int | None:
-    """Return the Telegram forum topic root ID for a message when available."""
     if message is None:
         return None
-
     for attribute in ("message_thread_id", "reply_to_top_message_id", "topic_id", "top_msg_id"):
         value = getattr(message, attribute, None)
         try:
@@ -184,8 +255,6 @@ def get_message_topic_id(message) -> int | None:
         except (TypeError, ValueError):
             continue
 
-    # Some client versions expose the MTProto reply header instead of the
-    # flattened reply_to_top_message_id convenience property.
     reply_header = getattr(message, "reply_to", None)
     if reply_header is not None:
         for attribute in ("reply_to_top_id", "top_msg_id", "reply_to_top_message_id"):
@@ -204,51 +273,34 @@ def get_message_topic_id(message) -> int | None:
     except (TypeError, ValueError):
         pass
 
-    # The topic creation service message is itself the topic root.
     if getattr(message, "forum_topic_created", None) is not None:
         try:
             return int(message.id)
         except (TypeError, ValueError, AttributeError):
             pass
-
-    # Do not infer General merely from is_topic_message: that boolean is true
-    # for named topics too. The caller may classify marker-free messages as
-    # General, but named topics must always match an actual root/thread ID.
     return None
 
 
 def message_belongs_to_topic(message, topic_id: int | None) -> bool:
-    """Fail closed for named topics so messages from adjacent topics never leak in."""
     if topic_id is None:
         return True
-
     try:
         if int(getattr(message, "id", 0) or 0) == int(topic_id):
-            return True  # topic-root service message
+            return True
     except (TypeError, ValueError):
         pass
-
     actual_topic = get_message_topic_id(message)
     if actual_topic is not None:
         return int(actual_topic) == int(topic_id)
-
-    # Telegram's General topic is topic ID 1. In a forum, messages without a
-    # top-message marker are General-topic messages; named topics have a root ID.
     return int(topic_id) == 1
 
 
 def _chat_kind(chat):
     value = getattr(chat, "type", None)
-    candidates = (
-        getattr(value, "value", None),
-        getattr(value, "name", None),
-        value,
-    )
-    for candidate in candidates:
+    for candidate in (getattr(value, "value", None), getattr(value, "name", None), value):
         if candidate is None:
             continue
-        text = str(candidate).lower().split(".")[-1]
-        text = re.sub(r"[^a-z]", "", text)
+        text = re.sub(r"[^a-z]", "", str(candidate).lower().split(".")[-1])
         if "supergroup" in text:
             return "supergroup"
         if text == "group" or text.endswith("group"):
@@ -264,12 +316,10 @@ def is_group_chat(chat) -> bool:
     kind = _chat_kind(chat)
     if kind in {"group", "supergroup"}:
         return True
-    # Compatibility for test doubles and old Message objects with no .type.
     return getattr(chat, "type", None) is None and int(getattr(chat, "id", 0) or 0) < 0
 
 
-async def get_destination(message: Message, owner_id: int):
-    """Use the current group when invoked there; otherwise use the saved group."""
+async def get_destination(message: Message, owner_id: int, client=None):
     chat = getattr(message, "chat", None)
     if chat and is_group_chat(chat):
         thread_id = getattr(message, "message_thread_id", None)
@@ -277,26 +327,30 @@ async def get_destination(message: Message, owner_id: int):
 
     saved = get_target(owner_id)
     if not saved:
+        bot_tag = ""
+        me = getattr(client, "me", None) if client else None
+        uname = getattr(me, "username", None) if me else None
+        if uname:
+            bot_tag = f"@{uname}"
         raise LookupError(
             "No destination group is set yet. Add the bot to your group as a regular member, "
-            "then run /settarget@YourBotUsername in that group."
+            f"then run /settarget{bot_tag} in that group."
         )
     return saved["target_chat_id"], saved.get("target_thread_id")
 
 
-# --- PEER CACHE HELPERS ---
-# Railway can restart with an empty peer cache. Resolve chats lazily.
-_resolved_peers = set()
+_resolved_peers: set[tuple[int, int]] = set()
 
 
 async def ensure_peer(client, chat_id, scan_limit: int = 300, timeout: int = 60) -> bool:
-    """Ensure the client can resolve a chat, with a bounded dialog-scan fallback."""
     cache_key = (id(client), chat_id)
     if isinstance(chat_id, int) and cache_key in _resolved_peers:
         return True
     try:
         await client.get_chat(chat_id)
         if isinstance(chat_id, int):
+            if len(_resolved_peers) > 2000:
+                _resolved_peers.clear()
             _resolved_peers.add(cache_key)
         return True
     except (KeyError, ValueError, PeerIdInvalid, ChannelInvalid, ChannelPrivate):
@@ -323,7 +377,6 @@ async def ensure_peer(client, chat_id, scan_limit: int = 300, timeout: int = 60)
 
 
 async def prepare_chats(reader, source_chat, target_chat, sender=None):
-    """Check source access for the reader and destination access for the sender."""
     sender = sender or reader
     if not await ensure_peer(reader, source_chat):
         return (

@@ -317,6 +317,21 @@ def _optional_kwargs(func, values: dict) -> dict:
     }
 
 
+def _thumb_param_name(target) -> str | None:
+    """Return 'thumbnail' or 'thumb' depending on the installed Kurigram/Pyrogram build."""
+    try:
+        params = inspect.signature(target).parameters
+        if "thumbnail" in params:
+            return "thumbnail"
+        if "thumb" in params:
+            return "thumb"
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return "thumbnail"
+    except (TypeError, ValueError):
+        return "thumbnail"
+    return None
+
+
 async def _download(
     reader,
     target,
@@ -351,6 +366,14 @@ async def _download(
                 flood_retries,
             )
             await asyncio.sleep(exc.value + 1)
+
+        except (TimeoutError, OSError) as exc:
+            if flood_retries >= 2:
+                raise
+            flood_retries += 1
+            logger.warning("Transient download error (%s); retry %s", exc, flood_retries)
+            await asyncio.sleep(2 * flood_retries)
+            continue
 
         except Exception as exc:  # noqa: BLE001
             if not refreshed_once and _is_file_reference_error(exc):
@@ -651,7 +674,7 @@ async def _stream_large_file_as_parts(
 
         if max_part_bytes < min_part_bytes:
             raise UnsupportedMedia(
-                "Render does not currently have enough free temporary disk space "
+                "Not enough free temporary disk space "
                 "for even a 64 MB upload part. No data was uploaded. "
                 f"Free space detected: {_fmt_size(free_bytes)}."
             )
@@ -667,7 +690,7 @@ async def _stream_large_file_as_parts(
             on_stage,
             f"🧩 Streaming transfer: {part_count} parts, "
             f"up to {_fmt_size(chunks_per_part * STREAM_CHUNK_BYTES)} each. "
-            f"Render free disk available: {_fmt_size(free_bytes)}."
+            f"Free disk available: {_fmt_size(free_bytes)}."
         )
 
         for part_index in range(part_count):
@@ -974,8 +997,10 @@ async def _reupload_file(
             ) and _supports_parameter(sender_method, "show_caption_above_media"):
                 kwargs["show_caption_above_media"] = True
 
-            if thumb_path and _supports_parameter(sender_method, "thumb"):
-                kwargs["thumb"] = thumb_path
+            if thumb_path:
+                thumb_key = _thumb_param_name(sender_method)
+                if thumb_key:
+                    kwargs[thumb_key] = thumb_path
 
             if media_type == enums.MessageMediaType.VIDEO:
                 kwargs.update(
@@ -1194,11 +1219,9 @@ async def reupload_media_group(
                 custom_thumb = (preferences or {}).get("thumb_path")
                 if thumb_mode == "custom" and custom_thumb and item.media != enums.MessageMediaType.PHOTO and os.path.isfile(custom_thumb) and os.path.getsize(custom_thumb) <= THUMB_MAX_BYTES:
                     input_cls = getattr(types, class_name)
-                    try:
-                        if "thumb" in inspect.signature(input_cls).parameters:
-                            kwargs["thumb"] = custom_thumb
-                    except (TypeError, ValueError):
-                        pass
+                    thumb_key = _thumb_param_name(input_cls)
+                    if thumb_key:
+                        kwargs[thumb_key] = custom_thumb
                 input_cls = getattr(types, class_name)
                 input_media.append(input_cls(**kwargs))
 

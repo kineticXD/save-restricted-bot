@@ -1,6 +1,7 @@
 kurigram==2.2.27
 TgCrypto
-Flask
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
 python-dotenv
 Pillow>=10.0.0
 yt-dlp[default]>=2025.11.12

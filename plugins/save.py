@@ -5,7 +5,7 @@ import shlex
 import time
 
 from pyrogram import Client, filters, enums
-from pyrogram.types import Message
+from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from config import OWNER_ID
 from storage import (
@@ -14,8 +14,16 @@ from storage import (
     save_batch_checkpoint,
     get_batch_checkpoint,
     clear_batch_checkpoint,
+    record_transferred_item,
+    is_already_transferred,
+    enqueue_batch,
+    pop_next_batch,
+    list_batch_queue,
+    clear_batch_queue,
 )
 from plugins.helpers import (
+    authorized_filter,
+    get_actor_id,
     parse_telegram_message_link,
     message_belongs_to_topic,
     get_message_topic_id,
@@ -127,7 +135,7 @@ def _telegram_error_text(exc: Exception) -> str:
 
 
 async def _destination(client, message):
-    return await get_destination(message, OWNER_ID)
+    return await get_destination(message, get_actor_id(message), client=client)
 
 
 _status_cooldowns: dict[int, float] = {}
@@ -137,10 +145,11 @@ _status_last_edit: dict[int, float] = {}
 class StatusBox:
     """Self-healing, lock-serialized status message: edits smoothly or posts a fresh message if stalled."""
 
-    def __init__(self, msg: Message | None, reply_fn, owner_key: int | None = None):
+    def __init__(self, msg: Message | None, reply_fn, owner_key: int | None = None, markup_fn=None):
         self.msg = msg
         self.reply_fn = reply_fn
         self.owner_key = owner_key
+        self.markup_fn = markup_fn
         self.last_text = ""
         self.last_success_at = 0.0
         self._lock = asyncio.Lock()
@@ -152,7 +161,7 @@ class StatusBox:
             now = time.monotonic()
             if self.msg is None:
                 try:
-                    self.msg = await self.reply_fn(text, parse_mode=enums.ParseMode.DISABLED)
+                    self.msg = await self.reply_fn(text, parse_mode=enums.ParseMode.DISABLED, reply_markup=self.markup_fn() if self.markup_fn else None)
                     if self.msg is not None:
                         now = time.monotonic()
                         self.last_success_at = now
@@ -172,7 +181,7 @@ class StatusBox:
                 return
 
             try:
-                await self.msg.edit_text(text, parse_mode=enums.ParseMode.DISABLED)
+                await self.msg.edit_text(text, parse_mode=enums.ParseMode.DISABLED, reply_markup=self.markup_fn() if self.markup_fn else None)
                 now = time.monotonic()
                 self.last_success_at = now
                 _status_last_edit[msg_id] = now
@@ -199,7 +208,7 @@ class StatusBox:
     async def _replace_with_fresh(self, text: str) -> None:
         old = self.msg
         try:
-            fresh = await self.reply_fn(text, parse_mode=enums.ParseMode.DISABLED)
+            fresh = await self.reply_fn(text, parse_mode=enums.ParseMode.DISABLED, reply_markup=self.markup_fn() if self.markup_fn else None)
             if fresh is not None:
                 now = time.monotonic()
                 self.msg = fresh
@@ -471,7 +480,7 @@ def _parse_single_options(tokens: list[str], rename_command: bool = False):
     return link, custom_name, custom_caption
 
 
-@Client.on_message(filters.command(["save", "rename"]) & filters.user(OWNER_ID))
+@Client.on_message(filters.command(["save", "rename"]) & authorized_filter())
 async def save_single(client: Client, message: Message):
     command_name = str((message.command or ["save"])[0]).split("@", 1)[0].lstrip("/").lower()
     try:
@@ -528,7 +537,7 @@ async def save_single(client: Client, message: Message):
             sender=poster,
             custom_filename=custom_name,
             custom_caption=custom_caption,
-            preferences=get_preferences(OWNER_ID),
+            preferences=get_preferences(get_actor_id(message)),
         )
         await _edit_status(status_msg, "✅ Uploaded successfully to your destination group.")
 
@@ -539,7 +548,7 @@ async def save_single(client: Client, message: Message):
         await _edit_status(status_msg, f"❌ Upload failed: {_telegram_error_text(exc)}")
 
 
-@Client.on_message(filters.command(["batch", "multibatch"]) & filters.user(OWNER_ID))
+@Client.on_message(filters.command(["batch", "multibatch"]) & authorized_filter())
 async def save_batch(client: Client, message: Message):
     """Accept /batch start end or titled /multibatch range pairs.
 
@@ -564,13 +573,16 @@ async def save_batch(client: Client, message: Message):
             return
         start_link, end_link = tokens[cursor], tokens[cursor + 1]
         cursor += 2
-        metadata = {"title": None, "names": None, "name_template": None, "caption": None, "only": None, "skip": None}
+        metadata = {"title": None, "names": None, "name_template": None, "caption": None, "only": None, "skip": None, "skip_duplicates": False}
         while cursor < len(tokens) and tokens[cursor].startswith("--"):
             flag = tokens[cursor]
             cursor += 1
+            if flag == "--skip-duplicates":
+                metadata["skip_duplicates"] = True
+                continue
             if flag not in {"--title", "--names", "--name-template", "--caption", "--only", "--skip"}:
                 await message.reply_text(
-                    f"❌ Unknown option {flag}. Use --title, --names, --name-template, --caption, --only or --skip."
+                    f"❌ Unknown option {flag}. Use --title, --names, --name-template, --caption, --only, --skip or --skip-duplicates."
                 )
                 return
             if cursor >= len(tokens) or tokens[cursor].startswith("--"):
@@ -656,11 +668,7 @@ async def save_batch(client: Client, message: Message):
         await message.reply_text(f"🎯 {exc}")
         return
 
-    owner_key = int(OWNER_ID)
-    if owner_key in active_jobs:
-        await message.reply_text("⚠️ A batch is already running. Use /cancel to stop it first.")
-        return
-
+    owner_key = get_actor_id(message)
     raw_specs_for_checkpoint = [
         {
             "start_link": s_link,
@@ -669,6 +677,14 @@ async def save_batch(client: Client, message: Message):
         }
         for s_link, e_link, meta in parsed_specs
     ]
+    if owner_key in active_jobs:
+        q_id = enqueue_batch(owner_key, raw_specs_for_checkpoint)
+        q_len = len(list_batch_queue(owner_key))
+        await message.reply_text(
+            f"📥 A batch is already running. Queued this job as #{q_id} (position {q_len}).\n"
+            "Use /queue to view or /clearqueue to cancel pending jobs."
+        )
+        return
     await _execute_batch_job(
         client=client,
         message=message,
@@ -690,9 +706,10 @@ async def _execute_batch_job(
     target_chat,
     target_thread,
     resume_after_id: int = 0,
+    resume_range_index: int = 0,
     initial_success: int = 0,
 ) -> None:
-    owner_key = int(OWNER_ID)
+    owner_key = get_actor_id(message)
     pairs_count = len(parsed_pairs)
     cancel_event = asyncio.Event()
     pause_event = asyncio.Event()
@@ -703,7 +720,19 @@ async def _execute_batch_job(
         max(0, end_ref.message_id - start_ref.message_id + 1)
         for start_ref, end_ref, _metadata in parsed_pairs
     )
-    status_msg = StatusBox(None, message.reply_text, owner_key=owner_key)
+
+    def _controls_markup():
+        if owner_key not in active_jobs:
+            return None
+        paused = not pause_event.is_set()
+        toggle_btn = (
+            InlineKeyboardButton("▶️ Resume", callback_data=f"batch_ctrl:resume:{owner_key}")
+            if paused
+            else InlineKeyboardButton("⏸ Pause", callback_data=f"batch_ctrl:pause:{owner_key}")
+        )
+        return InlineKeyboardMarkup([[toggle_btn, InlineKeyboardButton("🛑 Cancel", callback_data=f"batch_ctrl:cancel:{owner_key}")]])
+
+    status_msg = StatusBox(None, message.reply_text, owner_key=owner_key, markup_fn=_controls_markup)
 
     try:
         await status_msg.update(
@@ -714,7 +743,7 @@ async def _execute_batch_job(
         )
         reader = get_userbot(client)
         poster = get_poster(client)
-        preferences = get_preferences(OWNER_ID)
+        preferences = get_preferences(owner_key)
 
         # Preflight all sources, then upload. This avoids starting range 1 only to
         # discover that range 3 is malformed or inaccessible.
@@ -760,7 +789,10 @@ async def _execute_batch_job(
                     (mid, smsg) for mid, smsg in prepared["messages"]
                     if message_matches_filter(smsg, only_kinds, skip_kinds)
                 ]
-            if resume_after_id:
+            range_idx0 = index - 1
+            if range_idx0 < int(resume_range_index or 0):
+                prepared["messages"] = []
+            elif range_idx0 == int(resume_range_index or 0) and resume_after_id:
                 prepared["messages"] = [
                     (mid, smsg) for mid, smsg in prepared["messages"]
                     if int(mid) > int(resume_after_id)
@@ -832,6 +864,7 @@ async def _execute_batch_job(
         attempted_count = 0
         batch_bytes = 0
         batch_state = {"range_num": 1, "pos": 0, "range_total": 0}
+        skipped_dups = 0
 
         def _batch_header() -> str:
             total_all = selected_total + int(initial_success)
@@ -875,6 +908,7 @@ async def _execute_batch_job(
 
             batch_state['range_num'] = range_number
             batch_state['range_total'] = len(messages)
+            last_range_idx = range_number - 1
             for position, (message_id, source_msg) in enumerate(messages, start=1):
                 batch_state['pos'] = position
                 if not pause_event.is_set():
@@ -896,6 +930,11 @@ async def _execute_batch_job(
                     cancelled = True
                     break
 
+                if (prepared.get("skip_duplicates") or preferences.get("skip_duplicates")) and is_already_transferred(owner_key, chat_id, int(message_id), target_chat):
+                    skipped_dups += 1
+                    processed_ids.add(global_key)
+                    continue
+
                 try:
                     media_group_id = getattr(source_msg, "media_group_id", None)
                     album_key = (str(chat_id), str(media_group_id)) if media_group_id else None
@@ -915,10 +954,23 @@ async def _execute_batch_job(
                         processed_albums.add(album_key)
 
                         if consumed:
+                            msg_by_id = {int(m_id): m_obj for m_id, m_obj in messages}
+                            album_bytes = 0
                             for consumed_id in consumed:
                                 processed_ids.add((str(chat_id), int(consumed_id)))
+                                record_transferred_item(owner_key, chat_id, int(consumed_id), target_chat)
+                                if int(consumed_id) in msg_by_id:
+                                    album_bytes += estimate_message_bytes(msg_by_id[int(consumed_id)])
                             success_count += len(consumed)
                             attempted_count += len(consumed)
+                            batch_bytes += album_bytes
+                            last_msg_id = max(last_msg_id, max(int(x) for x in consumed))
+                            record_transfer_stats(owner_key, files=len(consumed), bytes_transferred=album_bytes)
+                            save_batch_checkpoint(
+                                owner_key, status="active", specs=raw_specs,
+                                last_range_index=last_range_idx, last_message_id=last_msg_id,
+                                success_count=success_count, total_count=selected_total + int(initial_success),
+                            )
 
                             await _edit_status(
                                 status_msg,
@@ -944,6 +996,7 @@ async def _execute_batch_job(
                     item_bytes = estimate_message_bytes(source_msg)
                     batch_bytes += item_bytes
                     record_transfer_stats(owner_key, files=1, bytes_transferred=item_bytes)
+                    record_transferred_item(owner_key, chat_id, int(message_id), target_chat)
                     if position % 5 == 0:
                         save_batch_checkpoint(
                             owner_key, status="active", specs=raw_specs,
@@ -1011,6 +1064,20 @@ async def _execute_batch_job(
     finally:
         active_jobs.pop(owner_key, None)
         pause_events.pop(owner_key, None)
+        if not cancelled:
+            next_specs = pop_next_batch(owner_key)
+            if next_specs:
+                next_pairs = []
+                for item in next_specs:
+                    s_ref = parse_telegram_message_link(item["start_link"])
+                    e_ref = parse_telegram_message_link(item["end_link"])
+                    if s_ref and e_ref:
+                        next_pairs.append((s_ref, e_ref, item.get("metadata") or {}))
+                if next_pairs:
+                    asyncio.create_task(_execute_batch_job(
+                        client=client, message=message, parsed_pairs=next_pairs,
+                        raw_specs=next_specs, target_chat=target_chat, target_thread=target_thread,
+                    ))
         raw_msg = status_msg.msg if isinstance(status_msg, StatusBox) else status_msg
         if raw_msg is not None:
             mid = int(getattr(raw_msg, 'id', 0) or 0)
@@ -1018,9 +1085,9 @@ async def _execute_batch_job(
             _status_last_edit.pop(mid, None)
 
 
-@Client.on_message(filters.command("cancel") & filters.user(OWNER_ID))
+@Client.on_message(filters.command("cancel") & authorized_filter())
 async def cancel_batch(client: Client, message: Message):
-    event = active_jobs.get(int(OWNER_ID))
+    event = active_jobs.get(get_actor_id(message))
     if not event:
         await message.reply_text("There is no active batch to cancel.")
         return
@@ -1030,9 +1097,9 @@ async def cancel_batch(client: Client, message: Message):
     )
 
 
-@Client.on_message(filters.command("pause") & filters.user(OWNER_ID))
+@Client.on_message(filters.command("pause") & authorized_filter())
 async def pause_batch(client: Client, message: Message):
-    owner_key = int(OWNER_ID)
+    owner_key = get_actor_id(message)
     if owner_key not in active_jobs:
         await message.reply_text("There is no active batch to pause.")
         return
@@ -1045,9 +1112,9 @@ async def pause_batch(client: Client, message: Message):
     await message.reply_text("⏸ Batch paused after the current file finishes. Use /resume to continue or /cancel to stop.")
 
 
-@Client.on_message(filters.command("resume") & filters.user(OWNER_ID))
+@Client.on_message(filters.command("resume") & authorized_filter())
 async def resume_batch(client: Client, message: Message):
-    owner_key = int(OWNER_ID)
+    owner_key = get_actor_id(message)
     if owner_key in active_jobs:
         pe = pause_events.get(owner_key)
         if pe and not pe.is_set():
@@ -1092,5 +1159,56 @@ async def resume_batch(client: Client, message: Message):
         target_chat=target_chat,
         target_thread=target_thread,
         resume_after_id=int(checkpoint.get("last_message_id") or 0),
+        resume_range_index=int(checkpoint.get("last_range_index") or 0),
         initial_success=int(checkpoint.get("success_count") or 0),
     )
+
+
+
+@Client.on_callback_query(authorized_filter() & filters.regex(r"^batch_ctrl:"))
+async def batch_control_callback(client: Client, query: CallbackQuery):
+    _, action, target_owner_str = query.data.split(":", 2)
+    actor_id = get_actor_id(query)
+    if str(actor_id) != target_owner_str:
+        await query.answer("Only the user who started this batch can control it.", show_alert=True)
+        return
+    if action == "cancel":
+        ev = active_jobs.get(actor_id)
+        if ev:
+            ev.set()
+            await query.answer("Cancellation requested.")
+        else:
+            await query.answer("No active batch.")
+    elif action == "pause":
+        pe = pause_events.get(actor_id)
+        if pe and pe.is_set():
+            pe.clear()
+            await query.answer("Batch paused after current file.")
+        else:
+            await query.answer("Already paused or finished.")
+    elif action == "resume":
+        pe = pause_events.get(actor_id)
+        if pe and not pe.is_set():
+            pe.set()
+            await query.answer("Batch resumed.")
+        else:
+            await query.answer("Batch is already running.")
+
+
+@Client.on_message(filters.command("queue") & authorized_filter())
+async def queue_handler(client: Client, message: Message):
+    items = list_batch_queue(get_actor_id(message))
+    if not items:
+        await message.reply_text("📭 Your batch queue is empty.")
+        return
+    lines = [f"📥 <b>Queued Batches ({len(items)})</b>"]
+    for idx, item in enumerate(items, 1):
+        lines.append(f"{idx}. Job #{item['id']} — {len(item['specs'])} range(s)")
+    lines.append("\nUse /clearqueue to remove all queued jobs.")
+    await message.reply_text("\n".join(lines), parse_mode=enums.ParseMode.HTML)
+
+
+@Client.on_message(filters.command("clearqueue") & authorized_filter())
+async def clear_queue_handler(client: Client, message: Message):
+    removed = clear_batch_queue(get_actor_id(message))
+    await message.reply_text(f"🗑 Cleared {removed} queued batch(es).")

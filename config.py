@@ -17,3 +17,18 @@ FORCE_REUPLOAD = os.environ.get("FORCE_REUPLOAD", "").strip().lower() in ("1", "
 # Optional extra cap (in MB) on files the bot will download + re-upload.
 # 0 = only Telegram's own limits apply (2000 MB, or 4000 MB for Premium accounts).
 MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", 0) or 0)
+
+# Optional comma-separated list of additional authorized user IDs.
+ALLOWED_USER_IDS: set[int] = {
+    int(part.strip())
+    for part in os.environ.get("ALLOWED_USER_IDS", "").split(",")
+    if part.strip().lstrip("-").isdigit()
+}
+if OWNER_ID:
+    ALLOWED_USER_IDS.add(OWNER_ID)
+
+# FloodWait safety cap (seconds) before tripping circuit breaker instead of hanging.
+MAX_FLOOD_SLEEP = max(10, int(os.environ.get("MAX_FLOOD_SLEEP", 120) or 120))
+MAX_CONCURRENT_TRANSFERS = max(1, int(os.environ.get("MAX_CONCURRENT_TRANSFERS", 1) or 1))
+LOG_FORMAT = os.environ.get("LOG_FORMAT", "text").strip().lower()
+WEB_AUTH_TOKEN = os.environ.get("WEB_AUTH_TOKEN", "").strip()

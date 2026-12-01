@@ -1,10 +1,6 @@
-# Build the bgutil PO-token HTTP provider with Node 22. Keep its version in sync
-# with the Python plugin pinned in requirements.txt.
 FROM node:22-bookworm-slim AS pot-provider-builder
 ARG BGUTIL_POT_PROVIDER_VERSION=2.0.2
 
-# The slim image may not have a usable CA bundle for Git's HTTPS verification.
-# Install the public CA certificates and explicitly tell Git which bundle to use.
 ENV DEBIAN_FRONTEND=noninteractive \
     GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
@@ -23,7 +19,6 @@ RUN git config --system http.sslCAInfo /etc/ssl/certs/ca-certificates.crt \
 WORKDIR /opt/bgutil-ytdlp-pot-provider/server
 RUN npm ci && npx tsc && rm -rf /opt/bgutil-ytdlp-pot-provider/.git
 
-# Python application image.
 FROM python:3.12-slim-bookworm
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -34,9 +29,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc build-essential ffmpeg ca-certificates libstdc++6 libgcc-s1 libatomic1 \
     libcairo2 libpango-1.0-0 libjpeg62-turbo libgif7 librsvg2-2 \
     && update-ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -u 10001 waguri
 
-# Copy the Node 22 runtime and the compiled bgutil server into this container.
 COPY --from=pot-provider-builder /usr/local/bin/node /usr/local/bin/node
 COPY --from=pot-provider-builder /opt/bgutil-ytdlp-pot-provider/server /opt/bgutil-ytdlp-pot-provider/server
 
@@ -45,8 +40,10 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
+RUN mkdir -p /app/data && chown -R waguri:waguri /app
+USER waguri
 
-# The provider is intentionally bound to loopback: it is unauthenticated and
-# must never be exposed as a public Railway port. Waguri and the provider share
-# this container, so yt-dlp reaches it at 127.0.0.1:4416.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:' + __import__('os').environ.get('PORT', '8080') + '/health', timeout=3)" || exit 1
+
 CMD ["sh", "-c", "node /opt/bgutil-ytdlp-pot-provider/server/build/main.js --host 127.0.0.1 --port 4416 & echo BGUTIL_PROVIDER_PID=$!; sleep 1; echo CONTAINER_STARTED; exec python -u main.py"]

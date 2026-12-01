@@ -29,10 +29,13 @@ from urllib.parse import urlsplit
 
 from pyrogram import Client, filters
 from pyrogram.enums import ParseMode
-from pyrogram.types import Message
+from PIL import Image
+from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from config import OWNER_ID
-from plugins.helpers import ensure_peer, get_destination
+from plugins.helpers import authorized_filter, ensure_peer, get_actor_id, get_destination, safe_execute
+from plugins.save import StatusBox
+from plugins.transfer import _progress_cb, _thumb_param_name
 
 try:
     import yt_dlp
@@ -49,6 +52,31 @@ DOWNLOAD_TIMEOUT = max(10, int(os.environ.get("YT_SOCKET_TIMEOUT", "25") or 25))
 
 _DOWNLOAD_LOCK = asyncio.Lock()
 _COOKIE_LOCK = threading.Lock()
+_YTDL_CANCEL_EVENTS: dict[int, asyncio.Event] = {}
+_YTDL_PENDING_URLS: dict[str, tuple[int, str]] = {}
+
+
+def _prepare_yt_thumbnail(downloaded_path: Path, attempt_dir: Path) -> str | None:
+    candidates = [
+        p for p in attempt_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
+    ]
+    if not candidates:
+        return None
+    src_thumb = max(candidates, key=lambda x: x.stat().st_mtime)
+    out_path = attempt_dir / "yt_thumb.jpg"
+    try:
+        with Image.open(src_thumb) as img:
+            img = img.convert("RGB")
+            img.thumbnail((320, 320), Image.Resampling.LANCZOS)
+            quality = 85
+            img.save(out_path, format="JPEG", quality=quality, optimize=True)
+            while out_path.stat().st_size > 200 * 1024 and quality > 45:
+                quality -= 8
+                img.save(out_path, format="JPEG", quality=quality, optimize=True)
+        return str(out_path) if out_path.stat().st_size <= 200 * 1024 else None
+    except Exception:
+        return None
 
 
 class YouTubeDownloadFailed(RuntimeError):
@@ -178,8 +206,8 @@ def _parse_quality(message: Message) -> tuple[str, str]:
         )
 
     url = _validate_youtube_url(args[0])
-    quality = args[1].lower() if len(args) > 1 else "best"
-    allowed = {"best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "audio"}
+    quality = args[1].lower() if len(args) > 1 else ""
+    allowed = {"", "best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "audio"}
     if quality not in allowed:
         raise ValueError("Quality must be best, 2160p, 1440p, 1080p, 720p, 480p, 360p or audio.")
     return url, quality
@@ -245,7 +273,7 @@ def _find_downloaded_file(info: dict, output_dir: Path) -> Path | None:
 
     files = [
         path for path in output_dir.iterdir()
-        if path.is_file() and not path.name.endswith((".part", ".ytdl", ".temp"))
+        if path.is_file() and not path.name.endswith((".part", ".ytdl", ".temp", ".jpg", ".jpeg", ".png", ".webp"))
     ]
     return max(files, key=lambda item: item.stat().st_mtime) if files else None
 
@@ -286,7 +314,7 @@ def _build_attempts(cookie_path: Path | None) -> list[tuple[str, Path | None, st
     return attempts
 
 
-def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | None, progress_state: dict) -> tuple[Path, dict]:
+def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | None, progress_state: dict, cancel_event: asyncio.Event | None = None) -> tuple[Path, dict]:
     if yt_dlp is None:
         raise YouTubeDownloadFailed("yt-dlp is not installed. Rebuild the Railway Docker image.")
 
@@ -339,10 +367,11 @@ def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | N
             "extractor_retries": 2,
             "file_access_retries": 2,
             "continuedl": False,
+            "writethumbnail": True,
             "overwrites": True,
             "concurrent_fragment_downloads": 4,
             "progress_hooks": [
-                lambda data: _update_progress(progress_state, data, player_client, index, len(attempts))
+                lambda data: _update_progress(progress_state, data, player_client, index, len(attempts), cancel_event)
             ],
         }
         if cookies:
@@ -396,7 +425,9 @@ def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | N
     )
 
 
-def _update_progress(state: dict, data: dict, player_client: str, index: int, total: int) -> None:
+def _update_progress(state: dict, data: dict, player_client: str, index: int, total: int, cancel_event: asyncio.Event | None = None) -> None:
+    if cancel_event and cancel_event.is_set():
+        raise RuntimeError('YouTube download cancelled by user.')
     status = data.get("status")
     if status == "downloading":
         percent = str(data.get("_percent_str", "")).strip()
@@ -437,7 +468,7 @@ def _status_command_help() -> str:
     )
 
 
-@Client.on_message(filters.command(["ytdl", "yt"]) & filters.user(OWNER_ID))
+@Client.on_message(filters.command(["ytdl", "yt"]) & authorized_filter())
 async def youtube_download_command(client: Client, message: Message):
     if yt_dlp is None:
         await message.reply_text("❌ yt-dlp is missing. Rebuild the Railway Docker image after applying the updated requirements.txt.")
@@ -449,8 +480,37 @@ async def youtube_download_command(client: Client, message: Message):
         await message.reply_text(str(exc), parse_mode=ParseMode.HTML)
         return
 
+    actor_id = get_actor_id(message)
+    if not quality:
+        import secrets as _secrets
+        token = _secrets.token_hex(4)
+        _YTDL_PENDING_URLS[token] = (actor_id, url)
+        if len(_YTDL_PENDING_URLS) > 100:
+            _YTDL_PENDING_URLS.pop(next(iter(_YTDL_PENDING_URLS)))
+        await message.reply_text(
+            "🎬 <b>Choose YouTube quality:</b>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton("Best", callback_data=f"ytdl_pick:{token}:best"),
+                    InlineKeyboardButton("1080p", callback_data=f"ytdl_pick:{token}:1080p"),
+                    InlineKeyboardButton("720p", callback_data=f"ytdl_pick:{token}:720p"),
+                ],
+                [
+                    InlineKeyboardButton("480p", callback_data=f"ytdl_pick:{token}:480p"),
+                    InlineKeyboardButton("🎵 MP3 Audio", callback_data=f"ytdl_pick:{token}:audio"),
+                    InlineKeyboardButton("❌ Cancel", callback_data=f"ytdl_pick:{token}:cancel"),
+                ],
+            ]),
+        )
+        return
+
+    await _run_ytdl_job(client, message, actor_id, url, quality)
+
+
+async def _run_ytdl_job(client: Client, message: Message, actor_id: int, url: str, quality: str) -> None:
     try:
-        target_chat, thread_id = await get_destination(message, OWNER_ID)
+        target_chat, thread_id = await get_destination(message, actor_id, client=client)
     except LookupError as exc:
         await message.reply_text(f"🎯 {exc}")
         return
@@ -465,19 +525,22 @@ async def youtube_download_command(client: Client, message: Message):
         await message.reply_text("⏳ Another YouTube download is already running. Try again when it finishes.")
         return
 
-    status = await message.reply_text("🔎 Checking the YouTube link and preparing extraction...")
+    cancel_ev = asyncio.Event()
+    _YTDL_CANCEL_EVENTS[actor_id] = cancel_ev
+    status_box = StatusBox(
+        None,
+        message.reply_text,
+        owner_key=actor_id,
+        markup_fn=lambda: InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Cancel", callback_data=f"ytdl_cancel:{actor_id}")]]),
+    )
+    await status_box.update("🔎 Checking the YouTube link and preparing extraction...", force=True)
     temp_root = Path(tempfile.mkdtemp(prefix="waguri-ytdl-", dir="/tmp"))
     progress_state = {"text": "Starting yt-dlp..."}
     try:
         cookie_path = _cookie_file_from_environment()
-        if cookie_path:
-            logger.info("YouTube cookies loaded from %s (file contents are not logged)", cookie_path)
-        else:
-            logger.info("No YouTube cookies configured; proceeding with anonymous client attempts")
-
         async with _DOWNLOAD_LOCK:
             download_task = asyncio.create_task(
-                asyncio.to_thread(_download_sync, url, quality, temp_root, cookie_path, progress_state)
+                asyncio.to_thread(_download_sync, url, quality, temp_root, cookie_path, progress_state, cancel_ev)
             )
             last_status = ""
             while not download_task.done():
@@ -485,73 +548,110 @@ async def youtube_download_command(client: Client, message: Message):
                 latest = progress_state.get("text", "")
                 if latest and latest != last_status:
                     last_status = latest
-                    try:
-                        await status.edit_text(f"⏬ {latest}")
-                    except Exception:
-                        logger.debug("Could not update YouTube progress message", exc_info=True)
+                    await status_box.update(f"⏬ {latest}")
             downloaded, info = await download_task
 
         file_size = downloaded.stat().st_size
         title = str(info.get("title") or downloaded.stem)
         caption = title[:1024]
-        safe_title = html.escape(title[:180])
-        await status.edit_text(
-            f"📤 Download complete: <b>{safe_title}</b>\n"
-            f"Size: <code>{file_size / (1024 * 1024):.1f} MB</code>\n"
-            "Uploading to your configured destination...",
-            parse_mode=ParseMode.HTML,
-        )
+        thumb_path = _prepare_yt_thumbnail(downloaded, downloaded.parent)
 
+        async def on_upload_stage(text: str):
+            await status_box.update(text)
+
+        progress = _progress_cb(on_upload_stage, f"⬆️ Uploading {title[:40]}")
         common = {
             "chat_id": target_chat,
             "caption": caption,
             "parse_mode": ParseMode.DISABLED,
             "message_thread_id": thread_id,
+            "progress": progress,
         }
         suffix = downloaded.suffix.lower()
         if quality == "audio" or suffix in {".mp3", ".m4a", ".opus"}:
-            await client.send_audio(
+            t_key = _thumb_param_name(client.send_audio)
+            if thumb_path and t_key:
+                common[t_key] = thumb_path
+            await safe_execute(
+                client.send_audio,
                 audio=str(downloaded),
                 title=title[:64],
                 duration=int(info.get("duration") or 0),
                 **common,
             )
         elif suffix == ".mp4":
-            await client.send_video(
+            t_key = _thumb_param_name(client.send_video)
+            if thumb_path and t_key:
+                common[t_key] = thumb_path
+            w = int(info.get("width") or 0)
+            h = int(info.get("height") or 0)
+            extra_dims = {"width": w, "height": h} if (w > 0 and h > 0) else {}
+            await safe_execute(
+                client.send_video,
                 video=str(downloaded),
                 duration=int(info.get("duration") or 0),
-                width=int(info.get("width") or 0) or None,
-                height=int(info.get("height") or 0) or None,
                 supports_streaming=True,
+                **extra_dims,
                 **common,
             )
         else:
-            await client.send_document(document=str(downloaded), **common)
+            t_key = _thumb_param_name(client.send_document)
+            if thumb_path and t_key:
+                common[t_key] = thumb_path
+            await safe_execute(client.send_document, document=str(downloaded), **common)
 
-        await status.edit_text(
-            f"✅ <b>YouTube download uploaded.</b>\n"
-            f"Title: {safe_title}\n"
-            f"Size: <code>{file_size / (1024 * 1024):.1f} MB</code>",
-            parse_mode=ParseMode.HTML,
+        status_box.markup_fn = None
+        await status_box.update(
+            f"✅ YouTube download uploaded.\nTitle: {title[:180]}\nSize: {file_size / (1024 * 1024):.1f} MB",
+            force=True,
         )
     except YouTubeDownloadFailed as exc:
+        status_box.markup_fn = None
         logger.error("YouTube download exhausted all attempts: %s", str(exc)[:2600])
-        await status.edit_text(
-            f"❌ <b>YouTube download failed.</b>\n<code>{html.escape(str(exc)[:700])}</code>\n"
-            "Full per-client diagnostics are in Railway Deploy Logs.",
-            parse_mode=ParseMode.HTML,
-        )
+        await status_box.update(f"❌ YouTube download failed.\n{str(exc)[:700]}", force=True)
     except Exception as exc:  # noqa: BLE001
+        status_box.markup_fn = None
         logger.exception("/ytdl command failed")
-        await status.edit_text(
-            f"❌ <b>YouTube download/upload failed:</b> <code>{html.escape(str(exc)[:700])}</code>",
-            parse_mode=ParseMode.HTML,
-        )
+        await status_box.update(f"❌ YouTube download/upload failed: {str(exc)[:700]}", force=True)
     finally:
+        _YTDL_CANCEL_EVENTS.pop(actor_id, None)
         shutil.rmtree(temp_root, ignore_errors=True)
 
 
-@Client.on_message(filters.command("ytstatus") & filters.user(OWNER_ID))
+@Client.on_callback_query(authorized_filter() & filters.regex(r"^ytdl_pick:"))
+async def ytdl_picker_callback(client: Client, query: CallbackQuery):
+    _, token, quality = query.data.split(":", 2)
+    entry = _YTDL_PENDING_URLS.pop(token, None)
+    if not entry:
+        await query.answer("This picker expired. Run /ytdl again.", show_alert=True)
+        return
+    owner_id, url = entry
+    if get_actor_id(query) != owner_id:
+        await query.answer("Only the requester can choose quality.", show_alert=True)
+        return
+    await query.answer()
+    if quality == "cancel":
+        await query.message.edit_text("🛑 YouTube download cancelled.")
+        return
+    await query.message.delete()
+    await _run_ytdl_job(client, query.message, owner_id, url, quality)
+
+
+@Client.on_callback_query(authorized_filter() & filters.regex(r"^ytdl_cancel:"))
+async def ytdl_cancel_callback(client: Client, query: CallbackQuery):
+    target_uid = int(query.data.split(":", 1)[1])
+    if get_actor_id(query) != target_uid:
+        await query.answer("Only the requester can cancel.", show_alert=True)
+        return
+    ev = _YTDL_CANCEL_EVENTS.get(target_uid)
+    if ev:
+        ev.set()
+        await query.answer("Cancellation requested.")
+    else:
+        await query.answer("Download already finished.")
+
+
+@Client.on_message(filters.command("ytstatus") & authorized_filter())
 async def youtube_status_command(client: Client, message: Message):
     await message.reply_text(_status_command_help(), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 

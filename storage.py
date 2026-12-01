@@ -1,11 +1,11 @@
-"""SQLite storage for Waguri's destination and transfer preferences."""
+"""SQLite storage for Waguri's destination, preferences, guard state, queue, and history."""
 from __future__ import annotations
 
 import json
 import os
 import sqlite3
-from datetime import datetime, timezone
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from typing import Optional
 
 DATA_DIR = os.environ.get("DATA_DIR", "data")
@@ -15,11 +15,14 @@ DEFAULT_PREFERENCES = {
     "caption_mode": "keep",       # keep | append | replace
     "caption_text": "",
     "thumb_path": "",
-    "thumb_mode": "source",    # source | custom | none
+    "thumb_mode": "source",       # source | custom | none
     "auto_pin": 0,
     "replace_rules": [],
     "media_filter": "",
+    "skip_duplicates": 0,
 }
+
+_INITIALIZED_PATHS: set[str] = set()
 
 
 def _connect():
@@ -45,7 +48,14 @@ def _database():
         db.close()
 
 
+def _ensure_initialized() -> None:
+    abs_path = os.path.abspath(DB_PATH)
+    if abs_path not in _INITIALIZED_PATHS:
+        init_storage()
+
+
 def init_storage() -> None:
+    abs_path = os.path.abspath(DB_PATH)
     with _database() as db:
         db.execute(
             """CREATE TABLE IF NOT EXISTS owner_settings (
@@ -66,10 +76,11 @@ def init_storage() -> None:
                 thumb_mode TEXT NOT NULL DEFAULT 'source',
                 auto_pin INTEGER NOT NULL DEFAULT 0,
                 replace_rules TEXT NOT NULL DEFAULT '[]',
+                media_filter TEXT NOT NULL DEFAULT '',
+                skip_duplicates INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             )"""
         )
-        # Add columns to an existing Waguri database without deleting preferences.
         existing_columns = {
             row[1] for row in db.execute("PRAGMA table_info(transfer_preferences)").fetchall()
         }
@@ -80,6 +91,10 @@ def init_storage() -> None:
         if "media_filter" not in existing_columns:
             db.execute(
                 "ALTER TABLE transfer_preferences ADD COLUMN media_filter TEXT NOT NULL DEFAULT ''"
+            )
+        if "skip_duplicates" not in existing_columns:
+            db.execute(
+                "ALTER TABLE transfer_preferences ADD COLUMN skip_duplicates INTEGER NOT NULL DEFAULT 0"
             )
         db.execute(
             """CREATE TABLE IF NOT EXISTS transfer_stats (
@@ -103,6 +118,50 @@ def init_storage() -> None:
                 updated_at TEXT NOT NULL
             )"""
         )
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS guard_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                flood_count INTEGER NOT NULL DEFAULT 0,
+                flood_reset_ts REAL NOT NULL DEFAULT 0,
+                circuit_open INTEGER NOT NULL DEFAULT 0,
+                circuit_until_ts REAL
+            )"""
+        )
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS transfer_history (
+                owner_id INTEGER NOT NULL,
+                source_chat_id TEXT NOT NULL,
+                source_message_id INTEGER NOT NULL,
+                target_chat_id TEXT NOT NULL,
+                transferred_at TEXT NOT NULL,
+                PRIMARY KEY (owner_id, source_chat_id, source_message_id, target_chat_id)
+            )"""
+        )
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS allowed_users (
+                user_id INTEGER PRIMARY KEY,
+                added_at TEXT NOT NULL
+            )"""
+        )
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS batch_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id INTEGER NOT NULL,
+                specs_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )"""
+        )
+    _INITIALIZED_PATHS.add(abs_path)
+
+
+def ping_storage() -> bool:
+    try:
+        _ensure_initialized()
+        with _database() as db:
+            db.execute("SELECT 1").fetchone()
+        return True
+    except Exception:
+        return False
 
 
 def set_target(
@@ -112,7 +171,7 @@ def set_target(
     title: str = "Telegram group",
     username: Optional[str] = None,
 ) -> None:
-    init_storage()
+    _ensure_initialized()
     with _database() as db:
         db.execute(
             """INSERT INTO owner_settings
@@ -134,7 +193,7 @@ def set_target(
 
 
 def get_target(owner_id: int):
-    init_storage()
+    _ensure_initialized()
     with _database() as db:
         row = db.execute(
             "SELECT * FROM owner_settings WHERE owner_id = ?", (int(owner_id),)
@@ -143,7 +202,7 @@ def get_target(owner_id: int):
 
 
 def clear_target(owner_id: int) -> bool:
-    init_storage()
+    _ensure_initialized()
     with _database() as db:
         cursor = db.execute(
             "DELETE FROM owner_settings WHERE owner_id = ?", (int(owner_id),)
@@ -153,7 +212,7 @@ def clear_target(owner_id: int) -> bool:
 
 def get_preferences(owner_id: int) -> dict:
     """Return persistent transfer preferences, including safe defaults."""
-    init_storage()
+    _ensure_initialized()
     result = dict(DEFAULT_PREFERENCES)
     with _database() as db:
         row = db.execute(
@@ -168,18 +227,19 @@ def get_preferences(owner_id: int) -> dict:
     except (TypeError, ValueError):
         result["replace_rules"] = []
     result["auto_pin"] = int(result.get("auto_pin", 0) or 0)
+    result["skip_duplicates"] = int(result.get("skip_duplicates", 0) or 0)
     return result
 
 
 def update_preference(owner_id: int, key: str, value) -> None:
     if key not in DEFAULT_PREFERENCES:
         raise ValueError(f"Unknown transfer preference: {key}")
-    init_storage()
+    _ensure_initialized()
     if key == "caption_mode" and value not in {"keep", "append", "replace"}:
         raise ValueError("caption_mode must be keep, append or replace")
     if key == "thumb_mode" and value not in {"source", "custom", "none"}:
         raise ValueError("thumb_mode must be source, custom or none")
-    if key == "auto_pin":
+    if key in {"auto_pin", "skip_duplicates"}:
         value = 1 if bool(value) else 0
     if key == "media_filter":
         tokens = [t.strip().lower() for t in str(value or "").split(",") if t.strip()]
@@ -208,7 +268,7 @@ def record_transfer_stats(
     failed: int = 0,
     batches: int = 0,
 ) -> None:
-    init_storage()
+    _ensure_initialized()
     now = datetime.now(timezone.utc).isoformat()
     with _database() as db:
         db.execute(
@@ -226,7 +286,7 @@ def record_transfer_stats(
 
 
 def get_transfer_stats(owner_id: int) -> dict:
-    init_storage()
+    _ensure_initialized()
     with _database() as db:
         row = db.execute(
             "SELECT * FROM transfer_stats WHERE owner_id = ?", (int(owner_id),)
@@ -252,7 +312,7 @@ def save_batch_checkpoint(
     success_count: int,
     total_count: int,
 ) -> None:
-    init_storage()
+    _ensure_initialized()
     now = datetime.now(timezone.utc).isoformat()
     with _database() as db:
         db.execute(
@@ -282,7 +342,7 @@ def save_batch_checkpoint(
 
 
 def get_batch_checkpoint(owner_id: int) -> Optional[dict]:
-    init_storage()
+    _ensure_initialized()
     with _database() as db:
         row = db.execute(
             "SELECT * FROM batch_checkpoints WHERE owner_id = ?", (int(owner_id),)
@@ -298,7 +358,117 @@ def get_batch_checkpoint(owner_id: int) -> Optional[dict]:
 
 
 def clear_batch_checkpoint(owner_id: int) -> bool:
-    init_storage()
+    _ensure_initialized()
     with _database() as db:
         cur = db.execute("DELETE FROM batch_checkpoints WHERE owner_id = ?", (int(owner_id),))
         return cur.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# Guard state, transfer deduplication history, allowed users, and batch queue
+# ---------------------------------------------------------------------------
+def save_guard_state(flood_count: int, flood_reset_ts: float, circuit_open: bool, circuit_until_ts: float | None) -> None:
+    _ensure_initialized()
+    with _database() as db:
+        db.execute(
+            """INSERT INTO guard_state(id, flood_count, flood_reset_ts, circuit_open, circuit_until_ts)
+               VALUES(1, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                 flood_count=excluded.flood_count,
+                 flood_reset_ts=excluded.flood_reset_ts,
+                 circuit_open=excluded.circuit_open,
+                 circuit_until_ts=excluded.circuit_until_ts""",
+            (int(flood_count), float(flood_reset_ts), 1 if circuit_open else 0, circuit_until_ts),
+        )
+
+
+def load_guard_state() -> Optional[dict]:
+    _ensure_initialized()
+    with _database() as db:
+        row = db.execute("SELECT * FROM guard_state WHERE id = 1").fetchone()
+    return dict(row) if row else None
+
+
+def record_transferred_item(owner_id: int, source_chat_id: str | int, source_message_id: int, target_chat_id: str | int) -> None:
+    _ensure_initialized()
+    with _database() as db:
+        db.execute(
+            """INSERT OR IGNORE INTO transfer_history
+               (owner_id, source_chat_id, source_message_id, target_chat_id, transferred_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (int(owner_id), str(source_chat_id), int(source_message_id), str(target_chat_id), datetime.now(timezone.utc).isoformat()),
+        )
+
+
+def is_already_transferred(owner_id: int, source_chat_id: str | int, source_message_id: int, target_chat_id: str | int) -> bool:
+    _ensure_initialized()
+    with _database() as db:
+        row = db.execute(
+            """SELECT 1 FROM transfer_history
+               WHERE owner_id = ? AND source_chat_id = ? AND source_message_id = ? AND target_chat_id = ?""",
+            (int(owner_id), str(source_chat_id), int(source_message_id), str(target_chat_id)),
+        ).fetchone()
+    return row is not None
+
+
+def add_allowed_user(user_id: int) -> None:
+    _ensure_initialized()
+    with _database() as db:
+        db.execute(
+            "INSERT OR IGNORE INTO allowed_users(user_id, added_at) VALUES(?, ?)",
+            (int(user_id), datetime.now(timezone.utc).isoformat()),
+        )
+
+
+def remove_allowed_user(user_id: int) -> bool:
+    _ensure_initialized()
+    with _database() as db:
+        cur = db.execute("DELETE FROM allowed_users WHERE user_id = ?", (int(user_id),))
+        return cur.rowcount > 0
+
+
+def list_allowed_users() -> list[int]:
+    _ensure_initialized()
+    with _database() as db:
+        rows = db.execute("SELECT user_id FROM allowed_users ORDER BY added_at").fetchall()
+    return [int(r["user_id"]) for r in rows]
+
+
+def enqueue_batch(owner_id: int, specs: list[dict]) -> int:
+    _ensure_initialized()
+    with _database() as db:
+        cur = db.execute(
+            "INSERT INTO batch_queue(owner_id, specs_json, created_at) VALUES(?, ?, ?)",
+            (int(owner_id), json.dumps(specs, ensure_ascii=False), datetime.now(timezone.utc).isoformat()),
+        )
+        return int(cur.lastrowid or 0)
+
+
+def pop_next_batch(owner_id: int) -> Optional[list[dict]]:
+    _ensure_initialized()
+    with _database() as db:
+        row = db.execute(
+            "SELECT id, specs_json FROM batch_queue WHERE owner_id = ? ORDER BY id ASC LIMIT 1",
+            (int(owner_id),),
+        ).fetchone()
+        if not row:
+            return None
+        db.execute("DELETE FROM batch_queue WHERE id = ?", (int(row["id"]),))
+        return json.loads(row["specs_json"])
+
+
+def list_batch_queue(owner_id: int) -> list[dict]:
+    _ensure_initialized()
+    with _database() as db:
+        rows = db.execute(
+            "SELECT id, specs_json, created_at FROM batch_queue WHERE owner_id = ? ORDER BY id ASC",
+            (int(owner_id),),
+        ).fetchall()
+    return [{"id": r["id"], "specs": json.loads(r["specs_json"]), "created_at": r["created_at"]} for r in rows]
+
+
+def clear_batch_queue(owner_id: int) -> int:
+    _ensure_initialized()
+    with _database() as db:
+        cur = db.execute("DELETE FROM batch_queue WHERE owner_id = ?", (int(owner_id),))
+        return int(cur.rowcount or 0)

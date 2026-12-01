@@ -1,9 +1,9 @@
 from pyrogram import Client, filters, enums
 from pyrogram.types import CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 
-from config import OWNER_ID
+from plugins.helpers import authorized_filter, get_actor_id, guard, is_group_chat
 from plugins.start import dashboard_text, dashboard_keyboard
-from plugins.helpers import guard, is_group_chat
+
 from plugins.save import active_jobs
 from storage import get_target, set_target, clear_target
 
@@ -20,14 +20,15 @@ def target_keyboard(has_target=True):
     return InlineKeyboardMarkup(rows)
 
 
-@Client.on_callback_query(filters.user(OWNER_ID) & filters.regex(r"^menu:"))
+@Client.on_callback_query(authorized_filter() & filters.regex(r"^menu:"))
 async def menu_callback(client: Client, query: CallbackQuery):
+    actor_id = get_actor_id(query)
     action = query.data.split(":", 1)[1]
     await query.answer()
 
     if action == "home":
         await query.message.edit_text(
-            dashboard_text(OWNER_ID),
+            dashboard_text(actor_id),
             reply_markup=dashboard_keyboard(),
             parse_mode=enums.ParseMode.HTML,
         )
@@ -40,7 +41,7 @@ async def menu_callback(client: Client, query: CallbackQuery):
             if thread_id == 1:
                 thread_id = None
             title = getattr(chat, "title", None) or "Telegram group"
-            set_target(OWNER_ID, chat.id, thread_id, title, getattr(chat, "username", None))
+            set_target(actor_id, chat.id, thread_id, title, getattr(chat, "username", None))
             text = (
                 "✅ DESTINATION SAVED\n\n"
                 f"Group: {title}\nChat ID: {chat.id}"
@@ -60,13 +61,13 @@ async def menu_callback(client: Client, query: CallbackQuery):
         return
 
     if action == "cleartarget":
-        removed = clear_target(OWNER_ID)
+        removed = clear_target(actor_id)
         text = "✅ Destination cleared." if removed else "No saved destination was found."
         await query.message.edit_text(text, reply_markup=target_keyboard(False))
         return
 
     if action == "cancel":
-        event = active_jobs.get(int(OWNER_ID))
+        event = active_jobs.get(int(actor_id))
         if event:
             event.set()
             text = "🛑 Cancellation requested. The current upload will finish, then the batch will stop."
@@ -134,7 +135,7 @@ async def menu_callback(client: Client, query: CallbackQuery):
             "For a public group, you can also use `/settarget @groupusername` in private.\n"
             "Administrator permissions are not needed and cannot be used to bypass group restrictions.",
         ),
-        "target": (target_page(),),
+        "target": (target_page(actor_id),),
         "help": (
             "❔ **QUICK HELP**\n\n"
             "• The bot account uploads to the destination group.\n"
@@ -149,7 +150,7 @@ async def menu_callback(client: Client, query: CallbackQuery):
     }
 
     if action == "stats":
-        target = get_target(OWNER_ID)
+        target = get_target(actor_id)
         target_label = (str(target["target_title"]).replace("`", "'") if target else "Not set")
         state = "PAUSED — flood safety limit reached" if guard.circuit_open else "READY"
         text = (
@@ -168,12 +169,12 @@ async def menu_callback(client: Client, query: CallbackQuery):
         await query.answer("Unknown menu action", show_alert=True)
         return
     parse_mode = enums.ParseMode.HTML if action in {"target", "multibatch", "rename", "settings"} else enums.ParseMode.MARKDOWN
-    keyboard = target_keyboard(bool(get_target(OWNER_ID))) if action == "target" else back_keyboard()
+    keyboard = target_keyboard(bool(get_target(actor_id))) if action == "target" else back_keyboard()
     await query.message.edit_text(page[0], reply_markup=keyboard, parse_mode=parse_mode)
 
 
-def target_page():
-    target = get_target(OWNER_ID)
+def target_page(actor_id):
+    target = get_target(actor_id)
     if not target:
         return "📍 DESTINATION\n\nNo group is configured. Use /settarget in your destination group."
     lines = [
