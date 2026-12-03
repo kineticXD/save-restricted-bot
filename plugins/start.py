@@ -91,7 +91,10 @@ async def help_handler(client: Client, message: Message):
         "<code>/ytdl URL [720p|1080p|audio]</code> — download a YouTube video/Short\n"
         "<code>/ytstatus</code> — check downloader, cookies and PO-token provider\n"
         "<code>/setytcookies</code> — reply to a Netscape cookies.txt file to save it\n"
-        "<code>/clearytcookies</code> — remove locally saved YouTube cookies\n\n"
+        "<code>/clearytcookies</code> — remove locally saved YouTube cookies\n"
+        "<code>/igdl URL [1080p|720p|audio]</code> — download Instagram Reels, Videos &amp; Posts\n"
+        "<code>/igstatus</code> — check Instagram downloader &amp; cookies\n"
+        "<code>/setigcookies</code> / <code>/clearigcookies</code> — manage Instagram cookies\n\n"
         "Use double quotes around titles or filenames that contain spaces."
     )
     await message.reply_text(text, parse_mode=enums.ParseMode.HTML)

@@ -144,7 +144,8 @@ async def menu_callback(client: Client, query: CallbackQuery):
             "• The source account must be able to access source content.\n"
             "• Batch uploads run sequentially with rate-limit protection.\n"
             "• `/ytdl URL [720p|1080p|audio]` downloads YouTube videos/Shorts to the configured destination.\n"
-            "• `/ytstatus` checks the downloader and PO-token provider.\n\n"
+            "• `/ytstatus` checks the downloader and PO-token provider.\n"
+            "• `/igdl URL [best|720p|audio]` downloads Instagram Reels, Videos & Carousels.\n\n"
             "Open `/help` for the complete command list.",
         ),
     }
