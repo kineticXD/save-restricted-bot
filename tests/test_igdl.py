@@ -46,9 +46,14 @@ if "pyrogram" not in sys.modules:
         private=_Filter(),
         text=_Filter(),
     )
-    _stub("pyrogram", {"Client": _Client, "filters": _filters, "enums": types.SimpleNamespace(ParseMode=types.SimpleNamespace(HTML="html"))})
-    _stub("pyrogram.enums", {"ParseMode": types.SimpleNamespace(HTML="html")})
-    _stub("pyrogram.errors", {"FloodWait": Exception, "RPCError": Exception, "MessageNotModified": Exception})
+    class _EnumProxy:
+        def __getattr__(self, name):
+            return name
+    _enums = types.SimpleNamespace(ParseMode=types.SimpleNamespace(HTML="html"), MessageMediaType=_EnumProxy())
+    _stub("pyrogram", {"Client": _Client, "filters": _filters, "enums": _enums})
+    _stub("pyrogram.enums", {"ParseMode": _enums.ParseMode, "MessageMediaType": _enums.MessageMediaType})
+    err_mod = _stub("pyrogram.errors", {"FloodWait": Exception, "RPCError": Exception, "MessageNotModified": Exception})
+    err_mod.__getattr__ = lambda _name: Exception
     _stub(
         "pyrogram.types",
         {
@@ -92,6 +97,44 @@ class TestInstagramDownloader(unittest.TestCase):
         self.assertIn("height<=720", _format_selector("720p"))
         self.assertTrue(_is_netscape_cookie_text(b"# Netscape HTTP Cookie File\n"))
         self.assertFalse(_is_netscape_cookie_text(b'{"cookies": []}'))
+
+
+
+    def test_extract_post_media_from_html_carousel_and_photo(self) -> None:
+        from plugins.igdl import _extract_post_media_from_html
+
+        sample_html = """
+        <html><head>
+        <meta property="og:description" content="Stoic daily post" />
+        </head><body>
+        <script>
+        {"display_url":"https:\/\/cdn.example.com\/p1.jpg?a=1\u0026b=2",
+         "display_url":"https:\/\/cdn.example.com\/p2.jpg?a=3",
+         "video_url":"https:\/\/cdn.example.com\/v1.mp4"}
+        </script></body></html>
+        """
+        title, media = _extract_post_media_from_html(sample_html)
+        self.assertEqual(title, "Stoic daily post")
+        self.assertEqual(len(media), 3)
+        self.assertEqual(media[0], ("video", "https://cdn.example.com/v1.mp4"))
+        self.assertEqual(media[1][0], "photo")
+
+    def test_igdl_command_replies_with_picker(self) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+        from plugins.igdl import igdl_command
+
+        msg = MagicMock()
+        msg.command = ["igdl", "https://www.instagram.com/reel/DfsZr0Pt8h-/?utm_source=ig_web_copy_link&fqnt=NTc4MTIwNjQ2YQ=="]
+        msg.text = f"/igdl {msg.command[1]}"
+        msg.from_user = MagicMock(id=7889403389)
+        msg.reply_text = AsyncMock()
+
+        asyncio.run(igdl_command(MagicMock(), msg))
+        msg.reply_text.assert_awaited_once()
+        kwargs = msg.reply_text.call_args.kwargs
+        self.assertNotIn("disable_web_page_preview", kwargs)
+        self.assertIn("reply_markup", kwargs)
 
 
 if __name__ == "__main__":

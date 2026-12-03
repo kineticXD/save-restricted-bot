@@ -1,4 +1,4 @@
-"""Instagram video, Reel, Carousel & Story downloader for Waguri.
+"""Instagram Video, Reel, Post (Photo & Carousel) & Story downloader for Waguri.
 
 Commands (authorized users / owner):
     /igdl <Instagram URL> [best|1080p|720p|480p|audio]
@@ -15,6 +15,8 @@ import base64
 import binascii
 import hashlib
 import html
+import http.cookiejar
+import json
 import logging
 import os
 import re
@@ -22,6 +24,7 @@ import shutil
 import tempfile
 import threading
 import time
+import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -61,6 +64,11 @@ _IGDL_CANCEL_EVENTS: dict[int, asyncio.Event] = {}
 _IGDL_PENDING_URLS: dict[str, tuple[int, str, float]] = {}
 _PENDING_TTL_SECONDS = 900.0
 _PENDING_MAX_ITEMS = 200
+
+_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 class InstagramDownloadFailed(RuntimeError):
@@ -243,6 +251,123 @@ def _collect_downloaded_items(info: dict, output_dir: Path) -> list[tuple[Path, 
     return items
 
 
+def _build_opener(cookie_file: Path | None) -> urllib.request.OpenerDirector:
+    handlers: list[urllib.request.BaseHandler] = []
+    if cookie_file and cookie_file.is_file():
+        cj = http.cookiejar.MozillaCookieJar(str(cookie_file))
+        try:
+            cj.load(ignore_discard=True, ignore_expires=True)
+            handlers.append(urllib.request.HTTPCookieProcessor(cj))
+        except Exception:
+            logger.debug("Could not load IG cookies into urllib opener", exc_info=True)
+    return urllib.request.build_opener(*handlers)
+
+
+def _extract_shortcode(url: str) -> str | None:
+    m = re.search(r"/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", url)
+    return m.group(1) if m else None
+
+
+def _extract_post_media_from_html(page_html: str) -> tuple[str, list[tuple[str, str]]]:
+    """Extract (caption, [(media_type, media_url), ...]) from Instagram embed/post HTML."""
+    title = "Instagram Post"
+    media: list[tuple[str, str]] = []
+    seen_urls: set[str] = set()
+
+    def _add(kind: str, u: str) -> None:
+        clean = html.unescape(u).replace("\\u0026", "&").replace("\\/", "/").strip()
+        if clean.startswith("http") and clean not in seen_urls:
+            seen_urls.add(clean)
+            media.append((kind, clean))
+
+    # 1. Try embedded JSON payload (window.__additionalDataLoaded / gql / shortcode_media)
+    for m in re.finditer(r'"video_url"\s*:\s*"([^"]+)"', page_html):
+        _add("video", m.group(1))
+    for m in re.finditer(r'"display_url"\s*:\s*"([^"]+)"', page_html):
+        # Skip display_url if a video_url was already extracted for a single reel/video
+        _add("photo", m.group(1))
+
+    # 2. Fallback to OpenGraph meta tags
+    if not media:
+        for m in re.finditer(
+            r'<meta[^>]+property=["\']og:(video(?::secure_url)?|image)["\'][^>]+content=["\']([^"\']+)["\']',
+            page_html,
+            re.IGNORECASE,
+        ):
+            kind = "video" if m.group(1).lower().startswith("video") else "photo"
+            _add(kind, m.group(2))
+
+    # 3. Caption / title from og:description or <title>
+    desc_m = re.search(
+        r'<meta[^>]+property=["\']og:(?:description|title)["\'][^>]+content=["\']([^"\']+)["\']',
+        page_html,
+        re.IGNORECASE,
+    )
+    if desc_m:
+        title = html.unescape(desc_m.group(1)).strip()
+
+    # If both video and its poster display_url were matched on a single non-carousel post, prefer video
+    videos = [x for x in media if x[0] == "video"]
+    photos = [x for x in media if x[0] == "photo"]
+    if videos and len(videos) == 1 and len(photos) == 1:
+        media = videos
+
+    return title, media
+
+
+def _download_ig_post_fallback_sync(
+    url: str,
+    output_dir: Path,
+    cookie_file: Path | None,
+    cancel_event: asyncio.Event,
+) -> tuple[dict, list[tuple[Path, dict]]]:
+    """Fallback for Instagram photo posts & mixed carousels when yt-dlp finds no video."""
+    opener = _build_opener(cookie_file)
+    shortcode = _extract_shortcode(url)
+    candidate_pages = []
+    if shortcode:
+        candidate_pages.append(f"https://www.instagram.com/p/{shortcode}/embed/captioned/")
+        candidate_pages.append(f"https://www.instagram.com/p/{shortcode}/")
+    candidate_pages.append(url)
+
+    title = "Instagram Post"
+    media_urls: list[tuple[str, str]] = []
+    for page_url in candidate_pages:
+        if cancel_event.is_set():
+            raise InstagramDownloadFailed("Cancelled by user.")
+        try:
+            req = urllib.request.Request(page_url, headers={"User-Agent": _USER_AGENT, "Accept-Language": "en-US,en;q=0.9"})
+            with opener.open(req, timeout=IG_SOCKET_TIMEOUT) as resp:
+                raw_html = resp.read().decode("utf-8", errors="ignore")
+            title, media_urls = _extract_post_media_from_html(raw_html)
+            if media_urls:
+                break
+        except Exception:
+            logger.debug("IG post fallback page fetch failed for %s", page_url, exc_info=True)
+
+    if not media_urls:
+        raise InstagramDownloadFailed(
+            "Could not extract media from this Instagram post. "
+            "If it is private or login-walled, upload fresh cookies with /setigcookies."
+        )
+
+    items: list[tuple[Path, dict]] = []
+    for idx, (kind, m_url) in enumerate(media_urls, start=1):
+        if cancel_event.is_set():
+            raise InstagramDownloadFailed("Cancelled by user.")
+        ext = ".mp4" if kind == "video" else ".jpg"
+        dest = output_dir / f"{idx:03d}_ig_post{ext}"
+        req = urllib.request.Request(m_url, headers={"User-Agent": _USER_AGENT, "Referer": "https://www.instagram.com/"})
+        with opener.open(req, timeout=IG_SOCKET_TIMEOUT) as resp, open(dest, "wb") as out_f:
+            shutil.copyfileobj(resp, out_f)
+        if dest.is_file() and dest.stat().st_size > 0:
+            items.append((dest, {"title": title}))
+
+    if not items:
+        raise InstagramDownloadFailed("Failed to download media files from this Instagram post.")
+    return {"title": title}, items
+
+
 def _friendly_ig_error(exc: Exception) -> str:
     msg = str(exc)
     low = msg.lower()
@@ -262,10 +387,10 @@ def _download_ig_sync(
     output_dir: Path,
     cookie_file: Path | None,
     cancel_event: asyncio.Event,
-    progress_cb,
+    progress_state: dict[str, str],
 ) -> tuple[dict, list[tuple[Path, dict]]]:
     if yt_dlp is None:
-        raise InstagramDownloadFailed("yt-dlp is not installed in this environment.")
+        return _download_ig_post_fallback_sync(url, output_dir, cookie_file, cancel_event)
 
     def _hook(d: dict) -> None:
         if cancel_event.is_set():
@@ -273,8 +398,14 @@ def _download_ig_sync(
         if d.get("status") == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             downloaded = d.get("downloaded_bytes") or 0
-            if progress_cb:
-                progress_cb(downloaded, total)
+            if total > 0:
+                pct = downloaded / total * 100
+                progress_state["text"] = (
+                    f"Downloading Instagram media: {pct:.1f}% "
+                    f"({downloaded / (1024*1024):.1f} / {total / (1024*1024):.1f} MB)"
+                )
+            else:
+                progress_state["text"] = f"Downloading Instagram media: {downloaded / (1024*1024):.1f} MB"
 
     opts: dict = {
         "outtmpl": str(output_dir / "%(autonumber)03d_%(id)s.%(ext)s"),
@@ -287,12 +418,7 @@ def _download_ig_sync(
         "retries": 3,
         "fragment_retries": 3,
         "progress_hooks": [_hook],
-        "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            ),
-        },
+        "http_headers": {"User-Agent": _USER_AGENT},
     }
     if quality == "audio":
         opts["postprocessors"] = [
@@ -305,140 +431,154 @@ def _download_ig_sync(
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
     except Exception as exc:
+        low = str(exc).lower()
+        # Photo posts / photo carousels have no video stream -> fall back to post extractor
+        if any(tok in low for tok in ("no video", "no suitable format", "empty media", "unsupported url")) or "/p/" in url:
+            try:
+                return _download_ig_post_fallback_sync(url, output_dir, cookie_file, cancel_event)
+            except Exception as fb_exc:
+                raise InstagramDownloadFailed(_friendly_ig_error(fb_exc)) from fb_exc
         raise InstagramDownloadFailed(_friendly_ig_error(exc)) from exc
 
     if not isinstance(info, dict):
-        raise InstagramDownloadFailed("Instagram did not return any media metadata.")
+        return _download_ig_post_fallback_sync(url, output_dir, cookie_file, cancel_event)
     items = _collect_downloaded_items(info, output_dir)
     if not items:
-        raise InstagramDownloadFailed("No downloadable media file was produced.")
+        return _download_ig_post_fallback_sync(url, output_dir, cookie_file, cancel_event)
     return info, items
 
 
 async def _run_igdl_job(
     client: Client,
-    reply_target: Message,
+    message: Message,
     actor_id: int,
     url: str,
     quality: str,
 ) -> None:
-    if _DOWNLOAD_LOCK.locked():
-        await reply_target.reply_text("⏳ Another Instagram download is already running. Please wait.")
+    try:
+        target_chat, thread_id = await get_destination(message, actor_id, client=client)
+    except LookupError as exc:
+        await message.reply_text(f"🎯 {exc}")
         return
 
-    dest_chat_id, dest_thread_id, dest_title = get_destination(actor_id, reply_target)
-    if not dest_chat_id:
-        await reply_target.reply_text("Set a destination group first with /settarget.")
+    if not await ensure_peer(client, target_chat):
+        await message.reply_text(
+            "❌ The bot cannot access the configured destination. Add it to that group as a regular member, then retry."
+        )
+        return
+
+    if _DOWNLOAD_LOCK.locked():
+        await message.reply_text("⏳ Another Instagram download is already running. Try again when it finishes.")
         return
 
     cancel_ev = asyncio.Event()
     _IGDL_CANCEL_EVENTS[actor_id] = cancel_ev
-    temp_root = Path(tempfile.mkdtemp(prefix="waguri-igdl-", dir="/tmp"))
-
-    def _cancel_kb() -> InlineKeyboardMarkup:
-        return InlineKeyboardMarkup(
+    status_box = StatusBox(
+        None,
+        message.reply_text,
+        owner_key=actor_id,
+        markup_fn=lambda: InlineKeyboardMarkup(
             [[InlineKeyboardButton("🛑 Cancel", callback_data=f"igdl_cancel:{actor_id}")]]
-        )
-
-    status_box = StatusBox(client, reply_target.chat.id, "📥 Starting Instagram download...", markup_fn=_cancel_kb)
-    await status_box.start()
+        ),
+    )
+    await status_box.update("🔎 Checking the Instagram link and extracting media...", force=True)
+    temp_root = Path(tempfile.mkdtemp(prefix="waguri-igdl-", dir="/tmp"))
+    progress_state = {"text": "Starting Instagram download..."}
 
     try:
+        cookie_file = _resolve_ig_cookies_file()
         async with _DOWNLOAD_LOCK:
-            cookie_file = _resolve_ig_cookies_file()
-            loop = asyncio.get_running_loop()
-            last_edit = {"ts": 0.0}
+            download_task = asyncio.create_task(
+                asyncio.to_thread(_download_ig_sync, url, quality, temp_root, cookie_file, cancel_ev, progress_state)
+            )
+            last_status = ""
+            while not download_task.done():
+                await asyncio.sleep(2.5)
+                latest = progress_state.get("text", "")
+                if latest and latest != last_status:
+                    last_status = latest
+                    await status_box.update(f"⏬ {latest}")
+            info, items = await download_task
 
-            def _dl_progress(downloaded: int, total: int) -> None:
-                now = time.monotonic()
-                if now - last_edit["ts"] < 2.0:
-                    return
-                last_edit["ts"] = now
-                if total > 0:
-                    pct = downloaded / total * 100
-                    msg = f"📥 Downloading Instagram media...\n{pct:.1f}% ({downloaded / (1024*1024):.1f} / {total / (1024*1024):.1f} MB)"
-                else:
-                    msg = f"📥 Downloading Instagram media...\n{downloaded / (1024*1024):.1f} MB"
-                loop.call_soon_threadsafe(lambda m=msg: asyncio.create_task(status_box.update(m)))
-
-            info, items = await asyncio.to_thread(
-                _download_ig_sync, url, quality, temp_root, cookie_file, cancel_ev, _dl_progress
+        total_bytes = sum(p.stat().st_size for p, _ in items)
+        if MAX_IG_FILE_MB and total_bytes > MAX_IG_FILE_MB * 1024 * 1024:
+            raise InstagramDownloadFailed(
+                f"Downloaded media ({total_bytes / (1024*1024):.1f} MB) exceeds IG_MAX_FILE_MB={MAX_IG_FILE_MB} MB."
             )
 
-            total_bytes = sum(p.stat().st_size for p, _ in items)
-            if MAX_IG_FILE_MB and total_bytes > MAX_IG_FILE_MB * 1024 * 1024:
-                raise InstagramDownloadFailed(
-                    f"Downloaded media ({total_bytes / (1024*1024):.1f} MB) exceeds IG_MAX_FILE_MB={MAX_IG_FILE_MB} MB."
+        title = str(info.get("title") or info.get("description") or "Instagram Media").strip()
+        caption = title[:1024]
+
+        async def on_upload_stage(text: str):
+            await status_box.update(text)
+
+        progress = _progress_cb(on_upload_stage, f"⬆️ Uploading {title[:40]}")
+        await status_box.update(f"⬆️ Uploading {len(items)} item(s)...", force=True)
+
+        if len(items) == 1:
+            fpath, meta = items[0]
+            suffix = fpath.suffix.lower()
+            thumb_path = _prepare_ig_thumbnail(fpath, temp_root, 0)
+            common = {
+                "chat_id": target_chat,
+                "caption": caption,
+                "parse_mode": ParseMode.DISABLED,
+                "message_thread_id": thread_id,
+                "progress": progress,
+            }
+            if quality == "audio" or suffix in {".m4a", ".mp3", ".opus"}:
+                t_key = _thumb_param_name(client.send_audio)
+                if thumb_path and t_key:
+                    common[t_key] = thumb_path
+                await safe_execute(client.send_audio, audio=str(fpath), duration=int(meta.get("duration") or 0), **common)
+            elif suffix in {".jpg", ".jpeg", ".png", ".webp"}:
+                await safe_execute(client.send_photo, photo=str(fpath), **common)
+            else:
+                t_key = _thumb_param_name(client.send_video)
+                if thumb_path and t_key:
+                    common[t_key] = thumb_path
+                w = int(meta.get("width") or 0)
+                h = int(meta.get("height") or 0)
+                dims = {"width": w, "height": h} if (w > 0 and h > 0) else {}
+                await safe_execute(
+                    client.send_video,
+                    video=str(fpath),
+                    duration=int(meta.get("duration") or 0),
+                    supports_streaming=True,
+                    **dims,
+                    **common,
+                )
+        else:
+            media_group = []
+            for idx, (fpath, meta) in enumerate(items):
+                suffix = fpath.suffix.lower()
+                item_caption = caption if idx == 0 else ""
+                if suffix in {".jpg", ".jpeg", ".png", ".webp"}:
+                    media_group.append(InputMediaPhoto(str(fpath), caption=item_caption, parse_mode=ParseMode.DISABLED))
+                else:
+                    media_group.append(
+                        InputMediaVideo(
+                            str(fpath),
+                            caption=item_caption,
+                            parse_mode=ParseMode.DISABLED,
+                            duration=int(meta.get("duration") or 0),
+                            supports_streaming=True,
+                        )
+                    )
+            for chunk_start in range(0, len(media_group), 10):
+                chunk = media_group[chunk_start : chunk_start + 10]
+                await safe_execute(
+                    client.send_media_group,
+                    chat_id=target_chat,
+                    media=chunk,
+                    message_thread_id=thread_id,
                 )
 
-            await ensure_peer(client, dest_chat_id)
-            title = str(info.get("title") or info.get("description") or "Instagram Media").strip()
-            caption = f"📸 <b>{html.escape(title[:200])}</b>"
-            thread_kw = {"message_thread_id": dest_thread_id} if dest_thread_id else {}
-
-            await status_box.update(f"📤 Uploading {len(items)} item(s) to {dest_title}...", force=True)
-
-            if len(items) == 1:
-                fpath, meta = items[0]
-                suffix = fpath.suffix.lower()
-                thumb_path = _prepare_ig_thumbnail(fpath, temp_root, 0)
-                common = {
-                    "chat_id": dest_chat_id,
-                    "caption": caption,
-                    "parse_mode": ParseMode.HTML,
-                    "progress": _progress_cb,
-                    "progress_args": (status_box, f"Uploading {fpath.name}"),
-                    **thread_kw,
-                }
-                if quality == "audio" or suffix in {".m4a", ".mp3", ".opus"}:
-                    t_key = _thumb_param_name(client.send_audio)
-                    if thumb_path and t_key:
-                        common[t_key] = thumb_path
-                    await safe_execute(client.send_audio, audio=str(fpath), duration=int(meta.get("duration") or 0), **common)
-                elif suffix in {".jpg", ".jpeg", ".png", ".webp"}:
-                    await safe_execute(client.send_photo, photo=str(fpath), **common)
-                else:
-                    t_key = _thumb_param_name(client.send_video)
-                    if thumb_path and t_key:
-                        common[t_key] = thumb_path
-                    w = int(meta.get("width") or 0)
-                    h = int(meta.get("height") or 0)
-                    dims = {"width": w, "height": h} if (w > 0 and h > 0) else {}
-                    await safe_execute(
-                        client.send_video,
-                        video=str(fpath),
-                        duration=int(meta.get("duration") or 0),
-                        supports_streaming=True,
-                        **dims,
-                        **common,
-                    )
-            else:
-                # Carousel / album: send in chunks of up to 10 items
-                media_group = []
-                for idx, (fpath, meta) in enumerate(items):
-                    suffix = fpath.suffix.lower()
-                    item_caption = caption if idx == 0 else ""
-                    if suffix in {".jpg", ".jpeg", ".png", ".webp"}:
-                        media_group.append(InputMediaPhoto(str(fpath), caption=item_caption, parse_mode=ParseMode.HTML))
-                    else:
-                        media_group.append(
-                            InputMediaVideo(
-                                str(fpath),
-                                caption=item_caption,
-                                parse_mode=ParseMode.HTML,
-                                duration=int(meta.get("duration") or 0),
-                                supports_streaming=True,
-                            )
-                        )
-                for chunk_start in range(0, len(media_group), 10):
-                    chunk = media_group[chunk_start : chunk_start + 10]
-                    await safe_execute(client.send_media_group, chat_id=dest_chat_id, media=chunk, **thread_kw)
-
-            status_box.markup_fn = None
-            await status_box.update(
-                f"✅ Instagram media uploaded ({len(items)} item(s), {total_bytes / (1024*1024):.1f} MB).",
-                force=True,
-            )
+        status_box.markup_fn = None
+        await status_box.update(
+            f"✅ Instagram media uploaded ({len(items)} item(s), {total_bytes / (1024*1024):.1f} MB).",
+            force=True,
+        )
     except InstagramDownloadFailed as exc:
         status_box.markup_fn = None
         await status_box.update(f"❌ Instagram download failed.\n{str(exc)[:700]}", force=True)
@@ -470,7 +610,7 @@ async def igdl_command(client: Client, message: Message):
     kb = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("🎬 Best Video", callback_data=f"igdl_pick:{token}:best"),
+                InlineKeyboardButton("🎬 Best Quality", callback_data=f"igdl_pick:{token}:best"),
                 InlineKeyboardButton("📺 1080p", callback_data=f"igdl_pick:{token}:1080p"),
             ],
             [
@@ -481,10 +621,9 @@ async def igdl_command(client: Client, message: Message):
         ]
     )
     await message.reply_text(
-        f"📸 <b>Choose Instagram download format</b>\n<code>{html.escape(url)}</code>",
+        f"📸 <b>Choose Instagram format:</b>",
         reply_markup=kb,
         parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
     )
 
 
@@ -535,9 +674,10 @@ async def ig_status_command(client: Client, message: Message):
     text = (
         "📸 <b>Instagram Downloader Status</b>\n\n"
         f"• <b>yt-dlp:</b> {'Ready' if ytdlp_ok else 'Missing'}\n"
+        f"• <b>Post photo/carousel fallback:</b> Ready\n"
         f"• <b>Cookies:</b> {html.escape(cookie_status)}\n"
         f"• <b>Max file size:</b> {f'{MAX_IG_FILE_MB} MB' if MAX_IG_FILE_MB else 'Telegram limit'}\n\n"
-        "Usage: <code>/igdl https://www.instagram.com/reel/...</code>"
+        "Usage: <code>/igdl https://www.instagram.com/reel/...</code> or <code>/igdl https://www.instagram.com/p/...</code>"
     )
     await message.reply_text(text, parse_mode=ParseMode.HTML)
 
