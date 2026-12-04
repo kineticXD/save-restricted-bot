@@ -58,8 +58,8 @@ if "pyrogram" not in sys.modules:
         "pyrogram.types",
         {
             "CallbackQuery": object,
-            "InlineKeyboardButton": object,
-            "InlineKeyboardMarkup": object,
+            "InlineKeyboardButton": lambda *a, **kw: (a, kw),
+            "InlineKeyboardMarkup": lambda rows: rows,
             "InputMediaPhoto": object,
             "InputMediaVideo": object,
             "Message": object,

@@ -326,17 +326,15 @@ async def get_destination(message: Message, owner_id: int, client=None):
         return chat.id, (None if thread_id == 1 else thread_id)
 
     saved = get_target(owner_id)
-    if not saved:
-        bot_tag = ""
-        me = getattr(client, "me", None) if client else None
-        uname = getattr(me, "username", None) if me else None
-        if uname:
-            bot_tag = f"@{uname}"
-        raise LookupError(
-            "No destination group is set yet. Add the bot to your group as a regular member, "
-            f"then run /settarget{bot_tag} in that group."
-        )
-    return saved["target_chat_id"], saved.get("target_thread_id")
+    if saved:
+        return saved["target_chat_id"], saved.get("target_thread_id")
+
+    # /settarget is optional: fall back to the current chat (e.g. private DM)
+    if chat and getattr(chat, "id", None) is not None:
+        thread_id = getattr(message, "message_thread_id", None)
+        return chat.id, (None if thread_id == 1 else thread_id)
+
+    raise LookupError("Could not determine a destination chat.")
 
 
 _resolved_peers: set[tuple[int, int]] = set()

@@ -158,6 +158,8 @@ async def register_bot_commands(bot):
         BotCommand("igstatus", "Check Instagram downloader readiness"),
         BotCommand("setigcookies", "Save an Instagram cookies.txt file"),
         BotCommand("clearigcookies", "Remove saved Instagram cookies"),
+        BotCommand("pindl", "Download a Pinterest video or picture"),
+        BotCommand("pinstatus", "Check Pinterest downloader readiness"),
         BotCommand("logs", "Download recent bot logs (owner)"),
         BotCommand("allowuser", "Authorize an extra user (owner)"),
         BotCommand("revokeuser", "Revoke an extra user (owner)"),
