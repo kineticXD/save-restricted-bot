@@ -146,7 +146,9 @@ async def menu_callback(client: Client, query: CallbackQuery):
             "• `/ytdl URL [720p|1080p|audio]` downloads YouTube videos/Shorts to the configured destination.\n"
             "• `/ytstatus` checks the downloader and PO-token provider.\n"
             "• `/igdl URL [best|720p|audio]` downloads Instagram Reels, Videos & Carousels.\n"
-            "• `/pindl URL` downloads Pinterest videos & pictures (no /settarget needed in DM).\n\n"
+            "• `/pindl URL` downloads Pinterest videos & pictures (no /settarget needed in DM).\n"
+            "• `/epub2pdf` converts a replied .epub file to PDF.\n"
+            "• `/pdf2img [1-5|images|zip]` converts PDF pages or extracts embedded images.\n\n"
             "Open `/help` for the complete command list.",
         ),
     }

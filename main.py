@@ -160,6 +160,8 @@ async def register_bot_commands(bot):
         BotCommand("clearigcookies", "Remove saved Instagram cookies"),
         BotCommand("pindl", "Download a Pinterest video or picture"),
         BotCommand("pinstatus", "Check Pinterest downloader readiness"),
+        BotCommand("epub2pdf", "Convert an EPUB book to PDF"),
+        BotCommand("pdf2img", "Convert PDF pages or extract images"),
         BotCommand("logs", "Download recent bot logs (owner)"),
         BotCommand("allowuser", "Authorize an extra user (owner)"),
         BotCommand("revokeuser", "Revoke an extra user (owner)"),
