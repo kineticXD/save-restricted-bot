@@ -37,3 +37,10 @@ WEB_AUTH_TOKEN = os.environ.get("WEB_AUTH_TOKEN", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
 GEMINI_MAX_FILE_MB = max(1, int(os.environ.get("GEMINI_MAX_FILE_MB", 45) or 45))
+
+# Optional Groq AI configuration (ultra-fast free tier via console.groq.com)
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+GROQ_MODEL = (
+    os.environ.get("GROQ_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct").strip()
+    or "meta-llama/llama-4-scout-17b-16e-instruct"
+)

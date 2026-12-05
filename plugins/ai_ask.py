@@ -1,21 +1,17 @@
-"""Gemini Vision & PDF AI Assistant plugin for Waguri (save-restricted-bot).
+"""Groq + Gemini Vision & PDF AI Assistant plugin for Waguri (save-restricted-bot).
 
-Optimized for minimum latency:
-  - Immediate placeholder reply + live streaming edits from Gemini
-  - Low-latency thinking_budget=0 (configurable via GEMINI_THINKING_BUDGET)
-  - Fast image downscaling (>1.5 MB) to speed up multimodal uploads
-
-Supports:
-  - /ask [prompt] (with attached or replied-to screenshot, photo, PDF, or text file)
-  - /aiclear (clears per-chat AI conversation memory)
-  - Group @mentions (e.g. replying to a screenshot/PDF with @BotName explain this)
-  - Direct DM screenshots/PDFs/questions (when not a /command or t.me link)
+Hybrid routing for maximum speed & accuracy:
+  - Groq (Llama 4 Scout) for near-instant text & screenshot/image replies
+  - Gemini for native PDF reading (with PyMuPDF text fallback for Groq-only setups)
+  - Automatic retry + cross-provider fallback if either API hits a temporary error
 """
 from __future__ import annotations
 
 import asyncio
+import base64
 import html
 import io
+import json
 import logging
 import mimetypes
 import os
@@ -30,8 +26,21 @@ from pyrogram import Client, enums, filters
 from pyrogram.errors import BadRequest, FloodWait, MessageNotModified
 from pyrogram.types import Message
 
-from config import GEMINI_API_KEY, GEMINI_MAX_FILE_MB, GEMINI_MODEL
+from config import GEMINI_API_KEY, GEMINI_MAX_FILE_MB, GEMINI_MODEL, GROQ_API_KEY, GROQ_MODEL
 from plugins.helpers import authorized_filter
+
+try:
+    import httpx
+except Exception:
+    httpx = None
+
+try:
+    import pymupdf
+except Exception:
+    try:
+        import fitz as pymupdf  # type: ignore[no-redef]
+    except Exception:
+        pymupdf = None
 
 try:
     from google import genai
@@ -46,13 +55,14 @@ TELEGRAM_MAX_LENGTH = 4000
 MAX_INLINE_BYTES = 18 * 1024 * 1024
 MAX_IMAGE_UPLOAD_BYTES = int(1.5 * 1024 * 1024)
 MAX_IMAGE_DIM = 2048
-STREAM_EDIT_INTERVAL = 0.9
+STREAM_EDIT_INTERVAL = 0.75
 THINKING_BUDGET = int(os.environ.get("GEMINI_THINKING_BUDGET", "0") or 0)
 FALLBACK_MODELS = [
     m.strip()
     for m in os.environ.get("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash,gemini-2.0-flash").split(",")
     if m.strip()
 ]
+GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 TEXT_EXTENSIONS = {
     ".txt", ".md", ".csv", ".json", ".py", ".js", ".ts",
@@ -135,7 +145,7 @@ def _get_gemini_client():
     if genai is None:
         raise RuntimeError("google-genai is not installed. Rebuild with updated requirements.txt.")
     if not GEMINI_API_KEY:
-        raise RuntimeError("GEMINI_API_KEY is not configured in environment variables.")
+        raise RuntimeError("GEMINI_API_KEY is not configured.")
     if _GEMINI_CLIENT is None:
         _GEMINI_CLIENT = genai.Client(api_key=GEMINI_API_KEY)
     return _GEMINI_CLIENT
@@ -270,6 +280,122 @@ def _normalize_image_bytes(data: bytes, mime_type: str) -> tuple[bytes, str]:
         return buf.getvalue(), "image/jpeg"
 
 
+def _extract_pdf_text_sync(pdf_bytes: bytes, max_chars: int = 45000) -> str:
+    if pymupdf is None:
+        return ""
+    parts: list[str] = []
+    total = 0
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+        for idx, page in enumerate(doc, start=1):
+            page_txt = (page.get_text("text") or "").strip()
+            if not page_txt:
+                continue
+            chunk = f"[Page {idx}]\n{page_txt}"
+            parts.append(chunk)
+            total += len(chunk)
+            if total >= max_chars:
+                break
+    combined = "\n\n".join(parts)
+    return combined[:max_chars]
+
+
+def build_groq_messages(
+    prompt: str,
+    attachments: list[_Attachment],
+    history: list[_ChatTurn],
+) -> list[dict]:
+    messages: list[dict] = [{"role": "system", "content": SYSTEM_INSTRUCTION}]
+    for turn in history:
+        messages.append(
+            {
+                "role": "user" if turn.role == "user" else "assistant",
+                "content": turn.text,
+            }
+        )
+
+    user_content: list[dict] = []
+    extra_text_blocks: list[str] = []
+
+    for att in attachments:
+        if att.mime_type.startswith("image/"):
+            data, mime = _normalize_image_bytes(att.data, att.mime_type)
+            b64 = base64.b64encode(data).decode("ascii")
+            user_content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{mime};base64,{b64}"},
+                }
+            )
+        elif att.mime_type == "application/pdf":
+            extracted = _extract_pdf_text_sync(att.data)
+            if extracted:
+                extra_text_blocks.append(f"[Extracted PDF: {att.filename}]\n{extracted}")
+            else:
+                raise RuntimeError("Scanned/image PDF requires GEMINI_API_KEY (no extractable text).")
+
+    combined_prompt = (
+        "\n\n".join(extra_text_blocks) + f"\n\n[User request]\n{prompt}"
+        if extra_text_blocks
+        else prompt
+    )
+
+    if user_content:
+        user_content.append({"type": "text", "text": combined_prompt})
+        messages.append({"role": "user", "content": user_content})
+    else:
+        messages.append({"role": "user", "content": combined_prompt})
+    return messages
+
+
+def _stream_groq_sync(
+    prompt: str,
+    attachments: list[_Attachment],
+    history: list[_ChatTurn],
+    loop: asyncio.AbstractEventLoop,
+    queue: asyncio.Queue[tuple[str, str | Exception | None]],
+) -> None:
+    if httpx is None:
+        raise RuntimeError("httpx is not installed.")
+    if not GROQ_API_KEY:
+        raise RuntimeError("GROQ_API_KEY is not configured.")
+
+    payload = {
+        "model": GROQ_MODEL,
+        "messages": build_groq_messages(prompt, attachments, history),
+        "temperature": 0.3,
+        "max_tokens": 4096,
+        "stream": True,
+    }
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    with httpx.Client(timeout=60.0) as client:
+        with client.stream("POST", GROQ_API_URL, headers=headers, json=payload) as resp:
+            if resp.status_code >= 400:
+                body = resp.read().decode("utf-8", errors="replace")
+                raise RuntimeError(f"Groq API {resp.status_code}: {body[:400]}")
+
+            for line in resp.iter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if raw == "[DONE]":
+                    break
+                try:
+                    event = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                choices = event.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                token = delta.get("content") or ""
+                if token:
+                    loop.call_soon_threadsafe(queue.put_nowait, ("chunk", token))
+
+
 def _build_gen_config(include_thinking: bool) -> genai_types.GenerateContentConfig:
     kwargs: dict = {
         "system_instruction": SYSTEM_INSTRUCTION,
@@ -281,7 +407,7 @@ def _build_gen_config(include_thinking: bool) -> genai_types.GenerateContentConf
     return genai_types.GenerateContentConfig(**kwargs)
 
 
-def _stream_sync(
+def _stream_gemini_sync(
     prompt: str,
     attachments: list[_Attachment],
     history: list[_ChatTurn],
@@ -388,16 +514,61 @@ def _stream_sync(
 
         if last_exc is not None:
             raise last_exc
-
-        loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
-    except Exception as exc:
-        loop.call_soon_threadsafe(queue.put_nowait, ("error", exc))
     finally:
         for fname in uploaded_files:
             try:
                 client.files.delete(name=fname)
             except Exception:
                 pass
+
+
+def select_providers(attachments: list[_Attachment]) -> list[str]:
+    """Choose provider order: Groq first for text/images, Gemini first for PDFs."""
+    has_pdf = any(att.mime_type == "application/pdf" for att in attachments)
+    providers: list[str] = []
+    if has_pdf:
+        if GEMINI_API_KEY:
+            providers.append("gemini")
+        if GROQ_API_KEY:
+            providers.append("groq")
+    else:
+        if GROQ_API_KEY:
+            providers.append("groq")
+        if GEMINI_API_KEY:
+            providers.append("gemini")
+    return providers
+
+
+def _stream_sync(
+    prompt: str,
+    attachments: list[_Attachment],
+    history: list[_ChatTurn],
+    loop: asyncio.AbstractEventLoop,
+    queue: asyncio.Queue[tuple[str, str | Exception | None]],
+) -> None:
+    providers = select_providers(attachments)
+    if not providers:
+        loop.call_soon_threadsafe(
+            queue.put_nowait,
+            ("error", RuntimeError("Set GROQ_API_KEY or GEMINI_API_KEY in environment variables.")),
+        )
+        return
+
+    last_exc: Exception | None = None
+    for idx, provider in enumerate(providers):
+        try:
+            if provider == "groq":
+                _stream_groq_sync(prompt, attachments, history, loop, queue)
+            else:
+                _stream_gemini_sync(prompt, attachments, history, loop, queue)
+            loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+            return
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 < len(providers):
+                logger.warning("Provider %s failed (%s); falling back to %s", provider, exc, providers[idx + 1])
+
+    loop.call_soon_threadsafe(queue.put_nowait, ("error", last_exc or RuntimeError("AI request failed.")))
 
 
 async def _get_bot_identity(client: Client) -> tuple[int, str | None]:
@@ -502,9 +673,9 @@ async def _finalize_streamed_reply(
 
 
 async def _run_ai_request(client: Client, message: Message, bot_username: str | None) -> None:
-    if not GEMINI_API_KEY:
+    if not GROQ_API_KEY and not GEMINI_API_KEY:
         await message.reply_text(
-            "GEMINI_API_KEY is not set yet. Add your free Google AI Studio key to Render/env and restart.",
+            "No AI key is configured yet. Add GROQ_API_KEY (fastest) or GEMINI_API_KEY in Render and restart.",
             parse_mode=enums.ParseMode.DISABLED,
         )
         return
@@ -513,7 +684,6 @@ async def _run_ai_request(client: Client, message: Message, bot_username: str | 
     user_prompt = strip_bot_mention(raw_text, bot_username)
     max_bytes = GEMINI_MAX_FILE_MB * 1024 * 1024
 
-    # Send immediate feedback so the user sees instant response (<0.3s)
     status_msg = await message.reply_text("⚡ Reading...", parse_mode=enums.ParseMode.DISABLED)
 
     attachments: list[_Attachment] = []
@@ -585,7 +755,11 @@ async def _run_ai_request(client: Client, message: Message, bot_username: str | 
                     and current_text != last_rendered
                     and (now - last_edit_ts >= STREAM_EDIT_INTERVAL or not last_rendered)
                 ):
-                    preview = current_text[:TELEGRAM_MAX_LENGTH - 8] + " ▌" if len(current_text) > TELEGRAM_MAX_LENGTH - 8 else current_text + " ▌"
+                    preview = (
+                        current_text[: TELEGRAM_MAX_LENGTH - 8] + " ▌"
+                        if len(current_text) > TELEGRAM_MAX_LENGTH - 8
+                        else current_text + " ▌"
+                    )
                     await _safe_edit(status_msg, preview, enums.ParseMode.DISABLED)
                     last_edit_ts = time.monotonic()
                     last_rendered = current_text
@@ -594,14 +768,14 @@ async def _run_ai_request(client: Client, message: Message, bot_username: str | 
             elif kind == "error":
                 raise payload  # type: ignore[misc]
     except Exception as err:
-        logger.exception("Gemini AI error: %s", err)
+        logger.exception("AI error: %s", err)
         await _safe_edit(status_msg, f"AI request failed: {err}", enums.ParseMode.DISABLED)
         return
     finally:
         if not stream_task.done():
             await stream_task
 
-    final_text = "".join(accumulated).strip() or "I received the input, but Gemini returned an empty response."
+    final_text = "".join(accumulated).strip() or "I received the input, but the AI returned an empty response."
 
     mem_note = (
         f"[Attached: {', '.join(a.filename for a in attachments)}] {user_prompt}"
