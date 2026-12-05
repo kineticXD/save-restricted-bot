@@ -48,6 +48,11 @@ MAX_IMAGE_UPLOAD_BYTES = int(1.5 * 1024 * 1024)
 MAX_IMAGE_DIM = 2048
 STREAM_EDIT_INTERVAL = 0.9
 THINKING_BUDGET = int(os.environ.get("GEMINI_THINKING_BUDGET", "0") or 0)
+FALLBACK_MODELS = [
+    m.strip()
+    for m in os.environ.get("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash,gemini-2.0-flash").split(",")
+    if m.strip()
+]
 
 TEXT_EXTENSIONS = {
     ".txt", ".md", ".csv", ".json", ".py", ".js", ".ts",
@@ -323,30 +328,66 @@ def _stream_sync(
         user_parts.append(genai_types.Part.from_text(text=prompt))
         contents.append(genai_types.Content(role="user", parts=user_parts))
 
-        try:
-            stream = client.models.generate_content_stream(
-                model=GEMINI_MODEL,
-                contents=contents,
-                config=_build_gen_config(include_thinking=True),
-            )
-            for chunk in stream:
-                part_text = getattr(chunk, "text", None) or ""
-                if part_text:
-                    loop.call_soon_threadsafe(queue.put_nowait, ("chunk", part_text))
-        except Exception as exc:
-            # If the selected model rejects thinking_budget, retry once without thinking_config
-            if "thinking" in str(exc).lower():
-                stream = client.models.generate_content_stream(
-                    model=GEMINI_MODEL,
-                    contents=contents,
-                    config=_build_gen_config(include_thinking=False),
-                )
-                for chunk in stream:
-                    part_text = getattr(chunk, "text", None) or ""
-                    if part_text:
-                        loop.call_soon_threadsafe(queue.put_nowait, ("chunk", part_text))
-            else:
-                raise
+        candidate_models: list[str] = []
+        for m in [GEMINI_MODEL, *FALLBACK_MODELS]:
+            if m and m not in candidate_models:
+                candidate_models.append(m)
+
+        last_exc: Exception | None = None
+        for idx, model_name in enumerate(candidate_models):
+            emitted_any = False
+            for attempt in range(2):
+                try:
+                    use_thinking = attempt == 0
+                    try:
+                        stream = client.models.generate_content_stream(
+                            model=model_name,
+                            contents=contents,
+                            config=_build_gen_config(include_thinking=use_thinking),
+                        )
+                        for chunk in stream:
+                            part_text = getattr(chunk, "text", None) or ""
+                            if part_text:
+                                emitted_any = True
+                                loop.call_soon_threadsafe(queue.put_nowait, ("chunk", part_text))
+                    except Exception as inner_exc:
+                        if use_thinking and "thinking" in str(inner_exc).lower() and not emitted_any:
+                            stream = client.models.generate_content_stream(
+                                model=model_name,
+                                contents=contents,
+                                config=_build_gen_config(include_thinking=False),
+                            )
+                            for chunk in stream:
+                                part_text = getattr(chunk, "text", None) or ""
+                                if part_text:
+                                    emitted_any = True
+                                    loop.call_soon_threadsafe(queue.put_nowait, ("chunk", part_text))
+                        else:
+                            raise
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    msg = str(exc).lower()
+                    is_transient = any(
+                        k in msg
+                        for k in ("503", "429", "500", "404", "unavailable", "resource_exhausted", "overloaded", "timeout", "not_found")
+                    )
+                    if emitted_any or not is_transient:
+                        raise
+                    if attempt == 0 and any(k in msg for k in ("503", "429", "500", "unavailable", "timeout")):
+                        logger.warning("Model %s transient error (%s); quick retry...", model_name, exc)
+                        time.sleep(1.5)
+                        continue
+                    break
+
+            if last_exc is None:
+                break
+            if idx + 1 < len(candidate_models):
+                logger.warning("Model %s unavailable (%s); falling back to %s", model_name, last_exc, candidate_models[idx + 1])
+
+        if last_exc is not None:
+            raise last_exc
 
         loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
     except Exception as exc:
