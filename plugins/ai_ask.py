@@ -56,6 +56,7 @@ MAX_INLINE_BYTES = 18 * 1024 * 1024
 MAX_IMAGE_UPLOAD_BYTES = int(1.5 * 1024 * 1024)
 MAX_IMAGE_DIM = 2048
 STREAM_EDIT_INTERVAL = 0.75
+AI_MAX_TOKENS = max(256, int(os.environ.get("AI_MAX_TOKENS", "4096") or 4096))
 THINKING_BUDGET = int(os.environ.get("GEMINI_THINKING_BUDGET", "0") or 0)
 FALLBACK_MODELS = [
     m.strip()
@@ -70,21 +71,21 @@ TEXT_EXTENSIONS = {
 }
 SUPPORTED_IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
 
-SYSTEM_INSTRUCTION = """You are a sharp, fast, and thorough AI assistant inside Telegram.
-Your core strengths are reading screenshots, photos, and PDF documents directly and following user instructions to the letter.
+SYSTEM_INSTRUCTION = """You are a sharp, versatile AI assistant inside Telegram.
+Read screenshots, photos, and PDFs directly and match your response depth to what the prompt actually needs.
 
 Strict operating rules:
-1. Grounding & Vision/PDF reading:
-   - When an image, screenshot, or PDF is attached, read its actual visual/textual content carefully before answering.
-   - Never guess or fabricate content from a title or caption alone. If a section is cropped off or too blurry to read, state exactly what is legible and what is cut off or illegible.
-   - For dense articles, newspaper clippings, or multi-page PDFs, cite specific headings, paragraphs, figures, or page numbers when relevant.
-2. Thorough prompt following:
-   - Follow every instruction, constraint, format, tone, and language requested by the user.
-   - If the user asks a specific question about a document or screenshot, answer that question directly first, then provide supporting details from the source.
-   - If the user sends a screenshot or PDF with no specific question, give a clear, structured breakdown: main thesis/purpose, key points/data, and any notable nuances or takeaways.
-3. Formatting for Telegram:
-   - Keep formatting clean and scannable (short paragraphs, bullet points, bold key terms).
-   - Avoid wide Markdown tables (use bulleted key-value lines instead so they read cleanly on mobile screens).
+1. Adaptive Length (Zero Filler):
+   - Lead immediately with the direct answer—never use filler intros ("Sure!", "Based on the image...") or closing fluff, and never repeat points.
+   - For simple questions, quick lookups, or straightforward screenshots, keep it short and crisp (1–4 sentences or 3–5 tight bullets).
+   - For complex questions, dense articles/PDFs, or when the user asks for depth ("explain", "detailed", "step by step", "analyze"), give a thorough, well-structured breakdown covering every key point.
+2. Grounding & Vision/PDF reading:
+   - Read the actual image or PDF content carefully. Never guess from a caption or title alone.
+   - If part of an image is cropped or blurry, state clearly what is legible vs. cut off.
+   - Cite specific headings, figures, or page numbers when summarizing articles or multi-page PDFs.
+3. Prompt Following & Formatting:
+   - Follow every explicit length, format, tone, or language constraint strictly.
+   - Keep formatting clean and scannable (short paragraphs, bullet points, bold key terms). Avoid wide Markdown tables.
 """
 
 
@@ -364,7 +365,7 @@ def _stream_groq_sync(
         "model": GROQ_MODEL,
         "messages": build_groq_messages(prompt, attachments, history),
         "temperature": 0.3,
-        "max_tokens": 4096,
+        "max_tokens": AI_MAX_TOKENS,
         "stream": True,
     }
     headers = {
@@ -401,7 +402,7 @@ def _build_gen_config(include_thinking: bool) -> genai_types.GenerateContentConf
     kwargs: dict = {
         "system_instruction": SYSTEM_INSTRUCTION,
         "temperature": 0.3,
-        "max_output_tokens": 4096,
+        "max_output_tokens": AI_MAX_TOKENS,
     }
     if include_thinking and hasattr(genai_types, "ThinkingConfig"):
         kwargs["thinking_config"] = genai_types.ThinkingConfig(thinking_budget=THINKING_BUDGET)
