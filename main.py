@@ -164,6 +164,7 @@ async def register_bot_commands(bot):
         BotCommand("pdf2img", "Convert PDF pages or extract images"),
         BotCommand("ask", "Ask AI about a screenshot, PDF, or question"),
         BotCommand("aiclear", "Clear AI chat memory"),
+        BotCommand("aistatus", "Check Groq/Gemini AI status & speed"),
         BotCommand("logs", "Download recent bot logs (owner)"),
         BotCommand("allowuser", "Authorize an extra user (owner)"),
         BotCommand("revokeuser", "Revoke an extra user (owner)"),

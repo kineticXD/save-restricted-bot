@@ -138,6 +138,7 @@ class _ConversationMemory:
 _MEMORY = _ConversationMemory()
 _GEMINI_CLIENT = None
 _BOT_IDENTITY_CACHE: dict[int, tuple[int, str | None]] = {}
+_LAST_RUN_INFO: dict[str, str] = {"provider": "none", "model": "-", "elapsed": "-", "note": "No AI requests yet"}
 
 
 def _get_gemini_client():
@@ -555,16 +556,31 @@ def _stream_sync(
         return
 
     last_exc: Exception | None = None
+    fallback_note = ""
     for idx, provider in enumerate(providers):
+        t0 = time.monotonic()
         try:
             if provider == "groq":
                 _stream_groq_sync(prompt, attachments, history, loop, queue)
+                _LAST_RUN_INFO.update({
+                    "provider": "groq",
+                    "model": GROQ_MODEL,
+                    "elapsed": f"{time.monotonic() - t0:.2f}s",
+                    "note": fallback_note or "ok",
+                })
             else:
                 _stream_gemini_sync(prompt, attachments, history, loop, queue)
+                _LAST_RUN_INFO.update({
+                    "provider": "gemini",
+                    "model": GEMINI_MODEL,
+                    "elapsed": f"{time.monotonic() - t0:.2f}s",
+                    "note": fallback_note or "ok",
+                })
             loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
             return
         except Exception as exc:
             last_exc = exc
+            fallback_note = f"{provider} failed: {str(exc)[:180]}"
             if idx + 1 < len(providers):
                 logger.warning("Provider %s failed (%s); falling back to %s", provider, exc, providers[idx + 1])
 
@@ -798,6 +814,23 @@ async def ask_command(client: Client, message: Message) -> None:
 async def aiclear_command(client: Client, message: Message) -> None:
     _MEMORY.clear(message.chat.id)
     await message.reply_text("AI conversation memory cleared for this chat.")
+
+
+@Client.on_message(filters.command("aistatus") & authorized_filter())
+async def aistatus_command(client: Client, message: Message) -> None:
+    groq_state = f"✅ Set (<code>{html.escape(GROQ_MODEL)}</code>)" if GROQ_API_KEY else "❌ Not set"
+    gemini_state = f"✅ Set (<code>{html.escape(GEMINI_MODEL)}</code>)" if GEMINI_API_KEY else "❌ Not set"
+    status_text = (
+        "<b>AI Engine Status</b>\n"
+        f"• <b>Groq (fast text/screenshots):</b> {groq_state}\n"
+        f"• <b>Gemini (PDFs &amp; fallback):</b> {gemini_state}\n\n"
+        "<b>Last Request:</b>\n"
+        f"• <b>Provider:</b> <code>{html.escape(_LAST_RUN_INFO['provider'])}</code> "
+        f"(<code>{html.escape(_LAST_RUN_INFO['model'])}</code>)\n"
+        f"• <b>Time:</b> {_LAST_RUN_INFO['elapsed']}\n"
+        f"• <b>Note:</b> <code>{html.escape(_LAST_RUN_INFO['note'])}</code>"
+    )
+    await message.reply_text(status_text, parse_mode=enums.ParseMode.HTML)
 
 
 @Client.on_message((filters.text | filters.photo | filters.document) & authorized_filter(), group=1)
