@@ -1,0 +1,551 @@
+"""Gemini Vision & PDF AI Assistant plugin for Waguri (save-restricted-bot).
+
+Supports:
+  - /ask [prompt] (with attached or replied-to screenshot, photo, PDF, or text file)
+  - /aiclear (clears per-chat AI conversation memory)
+  - Group @mentions (e.g. replying to a screenshot/PDF with @BotName explain this)
+  - Direct DM screenshots/PDFs/questions (when not a /command or t.me link)
+"""
+from __future__ import annotations
+
+import asyncio
+import html
+import io
+import logging
+import mimetypes
+import os
+import re
+import tempfile
+import time
+from collections import deque
+from dataclasses import dataclass, field
+
+from PIL import Image
+from pyrogram import Client, enums, filters
+from pyrogram.errors import BadRequest
+from pyrogram.types import Message
+
+from config import GEMINI_API_KEY, GEMINI_MAX_FILE_MB, GEMINI_MODEL
+from plugins.helpers import authorized_filter
+
+try:
+    from google import genai
+    from google.genai import types as genai_types
+except Exception:
+    genai = None
+    genai_types = None
+
+logger = logging.getLogger(__name__)
+
+TELEGRAM_MAX_LENGTH = 4000
+MAX_INLINE_BYTES = 18 * 1024 * 1024
+TEXT_EXTENSIONS = {
+    ".txt", ".md", ".csv", ".json", ".py", ".js", ".ts",
+    ".html", ".css", ".yaml", ".yml", ".xml", ".log",
+}
+SUPPORTED_IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+
+SYSTEM_INSTRUCTION = """You are a sharp, thorough, and reliable AI assistant inside Telegram.
+Your core strengths are reading screenshots, photos, and PDF documents directly and following user instructions to the letter.
+
+Strict operating rules:
+1. Grounding & Vision/PDF reading:
+   - When an image, screenshot, or PDF is attached, read its actual visual/textual content carefully before answering.
+   - Never guess or fabricate content from a title or caption alone. If a section is cropped off or too blurry to read, state exactly what is legible and what is cut off or illegible.
+   - For dense articles, newspaper clippings, or multi-page PDFs, cite specific headings, paragraphs, figures, or page numbers when relevant.
+2. Thorough prompt following:
+   - Follow every instruction, constraint, format, tone, and language requested by the user.
+   - If the user asks a specific question about a document or screenshot, answer that question directly first, then provide supporting details from the source.
+   - If the user sends a screenshot or PDF with no specific question, give a clear, structured breakdown: main thesis/purpose, key points/data, and any notable nuances or takeaways.
+3. Formatting for Telegram:
+   - Keep formatting clean and scannable (short paragraphs, bullet points, bold key terms).
+   - Avoid wide Markdown tables (use bulleted key-value lines instead so they read cleanly on mobile screens).
+"""
+
+
+@dataclass
+class _Attachment:
+    data: bytes
+    mime_type: str
+    filename: str = "file"
+
+
+@dataclass
+class _ChatTurn:
+    role: str
+    text: str
+    timestamp: float = field(default_factory=time.time)
+
+
+class _ConversationMemory:
+    def __init__(self, max_turns: int = 10, ttl_seconds: int = 7200) -> None:
+        self.max_turns = max_turns
+        self.ttl_seconds = ttl_seconds
+        self._store: dict[int, deque[_ChatTurn]] = {}
+
+    def _prune(self, chat_id: int) -> None:
+        history = self._store.get(chat_id)
+        if not history:
+            return
+        cutoff = time.time() - self.ttl_seconds
+        while history and history[0].timestamp < cutoff:
+            history.popleft()
+        if not history:
+            self._store.pop(chat_id, None)
+
+    def get_history(self, chat_id: int) -> list[_ChatTurn]:
+        self._prune(chat_id)
+        return list(self._store.get(chat_id, ()))
+
+    def append(self, chat_id: int, role: str, text: str) -> None:
+        if not text:
+            return
+        self._prune(chat_id)
+        if chat_id not in self._store:
+            self._store[chat_id] = deque(maxlen=self.max_turns * 2)
+        trimmed = text if len(text) <= 4000 else text[:3997] + "..."
+        self._store[chat_id].append(_ChatTurn(role=role, text=trimmed))
+
+    def clear(self, chat_id: int) -> None:
+        self._store.pop(chat_id, None)
+
+
+_MEMORY = _ConversationMemory()
+_GEMINI_CLIENT = None
+_BOT_IDENTITY_CACHE: dict[int, tuple[int, str | None]] = {}
+
+
+def _get_gemini_client():
+    global _GEMINI_CLIENT
+    if genai is None:
+        raise RuntimeError("google-genai is not installed. Rebuild with updated requirements.txt.")
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY is not configured in environment variables.")
+    if _GEMINI_CLIENT is None:
+        _GEMINI_CLIENT = genai.Client(api_key=GEMINI_API_KEY)
+    return _GEMINI_CLIENT
+
+
+def strip_bot_mention(text: str, bot_username: str | None) -> str:
+    if not text:
+        return ""
+    cleaned = text
+    if bot_username:
+        cleaned = re.sub(rf"@{re.escape(bot_username)}\b", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^\s*/ask(?:@\w+)?\b", "", cleaned, flags=re.IGNORECASE)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
+def _convert_tables(text: str) -> str:
+    lines = text.splitlines()
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if (
+            "|" in line
+            and i + 1 < len(lines)
+            and re.match(r"^\s*\|?[\s:\-|]+\|\s*$", lines[i + 1])
+        ):
+            headers = [c.strip() for c in line.strip().strip("|").split("|")]
+            i += 2
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                row = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                pairs = []
+                for idx, val in enumerate(row):
+                    if not val:
+                        continue
+                    label = headers[idx] if idx < len(headers) and headers[idx] else f"Col {idx + 1}"
+                    pairs.append(f"**{label}:** {val}")
+                if pairs:
+                    out.append("• " + " | ".join(pairs))
+                i += 1
+            out.append("")
+            continue
+        out.append(line)
+        i += 1
+    return "\n".join(out)
+
+
+def markdown_to_telegram_html(text: str) -> str:
+    if not text:
+        return ""
+    text = _convert_tables(text)
+
+    code_blocks: list[str] = []
+
+    def _save_code_block(match: re.Match[str]) -> str:
+        lang = (match.group(1) or "").strip()
+        code = html.escape(match.group(2).strip("\n"))
+        if lang:
+            rendered = f'<pre><code class="language-{html.escape(lang)}">{code}</code></pre>'
+        else:
+            rendered = f"<pre>{code}</pre>"
+        code_blocks.append(rendered)
+        return f"\x00CODEBLOCK{len(code_blocks) - 1}\x00"
+
+    text = re.sub(r"```([a-zA-Z0-9_+-]*)\n(.*?)```", _save_code_block, text, flags=re.DOTALL)
+
+    inline_codes: list[str] = []
+
+    def _save_inline_code(match: re.Match[str]) -> str:
+        inline_codes.append(f"<code>{html.escape(match.group(1))}</code>")
+        return f"\x00INLINECODE{len(inline_codes) - 1}\x00"
+
+    text = re.sub(r"`([^`\n]+)`", _save_inline_code, text)
+
+    links: list[str] = []
+
+    def _save_link(match: re.Match[str]) -> str:
+        label = html.escape(match.group(1), quote=False)
+        url = html.escape(match.group(2), quote=True)
+        links.append(f'<a href="{url}">{label}</a>')
+        return f"\x00LINK{len(links) - 1}\x00"
+
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", _save_link, text)
+    text = html.escape(text, quote=False)
+    text = re.sub(r"(?m)^#{1,6}\s+(.+?)$", r"<b>\1</b>", text)
+    text = re.sub(r"(?m)^[ \t]*[-*]\s+", "• ", text)
+    text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text, flags=re.DOTALL)
+    text = re.sub(r"__(.+?)__", r"<b>\1</b>", text, flags=re.DOTALL)
+    text = re.sub(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)", r"<i>\1</i>", text)
+
+    for idx, link_html in enumerate(links):
+        text = text.replace(f"\x00LINK{idx}\x00", link_html)
+    for idx, snippet in enumerate(inline_codes):
+        text = text.replace(f"\x00INLINECODE{idx}\x00", snippet)
+    for idx, block in enumerate(code_blocks):
+        text = text.replace(f"\x00CODEBLOCK{idx}\x00", block)
+
+    return text.strip()
+
+
+def split_text_chunks(text: str, max_length: int = TELEGRAM_MAX_LENGTH) -> list[str]:
+    if len(text) <= max_length:
+        return [text]
+    chunks: list[str] = []
+    remaining = text
+    while len(remaining) > max_length:
+        slice_part = remaining[:max_length]
+        split_at = slice_part.rfind("\n\n")
+        if split_at < max_length // 3:
+            split_at = slice_part.rfind("\n")
+        if split_at < max_length // 3:
+            split_at = slice_part.rfind(" ")
+        if split_at <= 0:
+            split_at = max_length
+        chunks.append(remaining[:split_at].rstrip())
+        remaining = remaining[split_at:].lstrip()
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+def _normalize_image_bytes(data: bytes, mime_type: str) -> tuple[bytes, str]:
+    if mime_type in ("image/jpeg", "image/png", "image/webp"):
+        return data, mime_type
+    with Image.open(io.BytesIO(data)) as img:
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, format="PNG")
+        return buf.getvalue(), "image/png"
+
+
+def _generate_sync(prompt: str, attachments: list[_Attachment], history: list[_ChatTurn]) -> str:
+    client = _get_gemini_client()
+    contents: list[genai_types.Content] = []
+    for turn in history:
+        role = "user" if turn.role == "user" else "model"
+        contents.append(
+            genai_types.Content(role=role, parts=[genai_types.Part.from_text(text=turn.text)])
+        )
+
+    user_parts: list = []
+    uploaded_files: list[str] = []
+
+    try:
+        for att in attachments:
+            data = att.data
+            mime = att.mime_type
+            if mime.startswith("image/"):
+                data, mime = _normalize_image_bytes(data, mime)
+
+            if len(data) <= MAX_INLINE_BYTES:
+                user_parts.append(genai_types.Part.from_bytes(data=data, mime_type=mime))
+            else:
+                suffix = os.path.splitext(att.filename)[1] or ".bin"
+                with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                    tmp.write(data)
+                    tmp_path = tmp.name
+                try:
+                    uploaded = client.files.upload(
+                        file=tmp_path,
+                        config={"mime_type": mime, "display_name": att.filename},
+                    )
+                    if uploaded.name:
+                        uploaded_files.append(uploaded.name)
+                    user_parts.append(uploaded)
+                finally:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+
+        user_parts.append(genai_types.Part.from_text(text=prompt))
+        contents.append(genai_types.Content(role="user", parts=user_parts))
+
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=contents,
+            config=genai_types.GenerateContentConfig(
+                system_instruction=SYSTEM_INSTRUCTION,
+                temperature=0.3,
+                max_output_tokens=4096,
+            ),
+        )
+        text = (response.text or "").strip()
+        return text or "I received the input, but Gemini returned an empty response."
+    finally:
+        for fname in uploaded_files:
+            try:
+                client.files.delete(name=fname)
+            except Exception:
+                pass
+
+
+async def _generate_with_retry(
+    prompt: str, attachments: list[_Attachment], history: list[_ChatTurn]
+) -> str:
+    delay = 2.0
+    for attempt in range(1, 4):
+        try:
+            return await asyncio.to_thread(_generate_sync, prompt, attachments, history)
+        except Exception as exc:
+            msg = str(exc).lower()
+            is_transient = any(
+                k in msg for k in ("429", "503", "500", "resource_exhausted", "overloaded", "timeout")
+            )
+            if not is_transient or attempt == 3:
+                raise
+            logger.warning("Transient Gemini error (attempt %d/3): %s", attempt, exc)
+            await asyncio.sleep(delay)
+            delay *= 2
+    raise RuntimeError("Gemini request failed.")
+
+
+async def _get_bot_identity(client: Client) -> tuple[int, str | None]:
+    cached = _BOT_IDENTITY_CACHE.get(id(client))
+    if cached:
+        return cached
+    me = await client.get_me()
+    ident = (int(me.id), getattr(me, "username", None))
+    _BOT_IDENTITY_CACHE[id(client)] = ident
+    return ident
+
+
+async def _download_media_bytes(client: Client, msg: Message, max_bytes: int) -> tuple[list[_Attachment], list[str]]:
+    attachments: list[_Attachment] = []
+    text_snippets: list[str] = []
+
+    if getattr(msg, "photo", None):
+        file_size = getattr(msg.photo, "file_size", 0) or 0
+        if file_size > max_bytes:
+            raise ValueError(f"Photo exceeds max size ({GEMINI_MAX_FILE_MB} MB).")
+        buf = await client.download_media(msg.photo, in_memory=True)
+        if buf is not None:
+            data = bytes(buf.getvalue()) if hasattr(buf, "getvalue") else bytes(buf)
+            attachments.append(_Attachment(data=data, mime_type="image/jpeg", filename="screenshot.jpg"))
+
+    doc = getattr(msg, "document", None)
+    if doc:
+        filename = getattr(doc, "file_name", None) or "document"
+        file_size = getattr(doc, "file_size", 0) or 0
+        if file_size > max_bytes:
+            raise ValueError(
+                f"File '{filename}' is too large ({file_size / (1024 * 1024):.1f} MB). "
+                f"Max AI file size is {GEMINI_MAX_FILE_MB} MB."
+            )
+        mime = (getattr(doc, "mime_type", None) or "").lower()
+        if not mime:
+            guessed, _ = mimetypes.guess_type(filename)
+            mime = (guessed or "").lower()
+        ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+
+        if mime == "application/pdf" or ext == ".pdf":
+            buf = await client.download_media(doc, in_memory=True)
+            if buf is not None:
+                data = bytes(buf.getvalue()) if hasattr(buf, "getvalue") else bytes(buf)
+                attachments.append(_Attachment(data=data, mime_type="application/pdf", filename=filename))
+        elif mime in SUPPORTED_IMAGE_MIMES or mime.startswith("image/"):
+            buf = await client.download_media(doc, in_memory=True)
+            if buf is not None:
+                data = bytes(buf.getvalue()) if hasattr(buf, "getvalue") else bytes(buf)
+                attachments.append(_Attachment(data=data, mime_type=mime or "image/png", filename=filename))
+        elif mime.startswith("text/") or ext in TEXT_EXTENSIONS:
+            buf = await client.download_media(doc, in_memory=True)
+            if buf is not None:
+                data = bytes(buf.getvalue()) if hasattr(buf, "getvalue") else bytes(buf)
+                decoded = data.decode("utf-8", errors="replace")
+                text_snippets.append(f"[Attached file: {filename}]\n{decoded[:30000]}")
+        else:
+            raise ValueError(
+                f"Unsupported file type '{mime or ext or 'unknown'}' ({filename}). "
+                "I can read screenshots/images, PDFs, and plain text/code files."
+            )
+
+    return attachments, text_snippets
+
+
+async def _keep_typing(client: Client, chat_id: int, stop_event: asyncio.Event) -> None:
+    while not stop_event.is_set():
+        try:
+            await client.send_chat_action(chat_id, enums.ChatAction.TYPING)
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=4.0)
+        except asyncio.TimeoutError:
+            continue
+
+
+async def _send_formatted_reply(message: Message, markdown_text: str) -> None:
+    html_text = markdown_to_telegram_html(markdown_text)
+    chunks = split_text_chunks(html_text)
+    for idx, chunk in enumerate(chunks):
+        try:
+            if idx == 0:
+                await message.reply_text(chunk, parse_mode=enums.ParseMode.HTML)
+            else:
+                await message.chat.send_message(chunk, parse_mode=enums.ParseMode.HTML)
+        except BadRequest as err:
+            logger.warning("HTML send failed (%s); falling back to plain text.", err)
+            for p_idx, p_chunk in enumerate(split_text_chunks(markdown_text)):
+                if idx == 0 and p_idx == 0:
+                    await message.reply_text(p_chunk, parse_mode=enums.ParseMode.DISABLED)
+                else:
+                    await message.chat.send_message(p_chunk, parse_mode=enums.ParseMode.DISABLED)
+            return
+
+
+async def _run_ai_request(client: Client, message: Message, bot_username: str | None) -> None:
+    if not GEMINI_API_KEY:
+        await message.reply_text(
+            "GEMINI_API_KEY is not set yet. Add your free Google AI Studio key to Render/env and restart.",
+            parse_mode=enums.ParseMode.DISABLED,
+        )
+        return
+
+    raw_text = message.text or message.caption or ""
+    user_prompt = strip_bot_mention(raw_text, bot_username)
+    max_bytes = GEMINI_MAX_FILE_MB * 1024 * 1024
+
+    attachments: list[_Attachment] = []
+    text_snippets: list[str] = []
+
+    try:
+        atts, snippets = await _download_media_bytes(client, message, max_bytes)
+        attachments.extend(atts)
+        text_snippets.extend(snippets)
+
+        replied = getattr(message, "reply_to_message", None)
+        if replied:
+            r_atts, r_snippets = await _download_media_bytes(client, replied, max_bytes)
+            attachments.extend(r_atts)
+            text_snippets.extend(r_snippets)
+            replied_text = (getattr(replied, "text", None) or getattr(replied, "caption", None) or "").strip()
+            if replied_text:
+                text_snippets.append(f"[Replied-to message text]\n{replied_text}")
+    except ValueError as err:
+        await message.reply_text(str(err), parse_mode=enums.ParseMode.DISABLED)
+        return
+    except Exception as err:
+        logger.exception("Failed to download Telegram media for /ask: %s", err)
+        await message.reply_text("Could not download the attached file from Telegram.")
+        return
+
+    if not user_prompt and not attachments and not text_snippets:
+        await message.reply_text(
+            "Reply to a screenshot/PDF with `/ask your question` or send a photo/PDF with a prompt.",
+            parse_mode=enums.ParseMode.MARKDOWN,
+        )
+        return
+
+    if not user_prompt:
+        user_prompt = (
+            "Analyze the attached image(s)/document(s) thoroughly. "
+            "Summarize the key points, or answer any questions shown in them."
+        )
+
+    full_prompt = (
+        "\n\n".join(text_snippets) + f"\n\n[User request]\n{user_prompt}"
+        if text_snippets
+        else user_prompt
+    )
+
+    chat_id = message.chat.id
+    stop_typing = asyncio.Event()
+    typing_task = asyncio.create_task(_keep_typing(client, chat_id, stop_typing))
+
+    try:
+        history = _MEMORY.get_history(chat_id)
+        reply_text = await _generate_with_retry(full_prompt, attachments, history)
+    except Exception as err:
+        logger.exception("Gemini AI error: %s", err)
+        await message.reply_text(
+            f"AI request failed: {err}",
+            parse_mode=enums.ParseMode.DISABLED,
+        )
+        return
+    finally:
+        stop_typing.set()
+        typing_task.cancel()
+
+    mem_note = (
+        f"[Attached: {', '.join(a.filename for a in attachments)}] {user_prompt}"
+        if attachments
+        else user_prompt
+    )
+    _MEMORY.append(chat_id, "user", mem_note)
+    _MEMORY.append(chat_id, "model", reply_text)
+
+    await _send_formatted_reply(message, reply_text)
+
+
+@Client.on_message(filters.command("ask") & authorized_filter())
+async def ask_command(client: Client, message: Message) -> None:
+    _, bot_username = await _get_bot_identity(client)
+    await _run_ai_request(client, message, bot_username)
+
+
+@Client.on_message(filters.command("aiclear") & authorized_filter())
+async def aiclear_command(client: Client, message: Message) -> None:
+    _MEMORY.clear(message.chat.id)
+    await message.reply_text("AI conversation memory cleared for this chat.")
+
+
+@Client.on_message((filters.text | filters.photo | filters.document) & authorized_filter(), group=1)
+async def ai_mention_or_dm_handler(client: Client, message: Message) -> None:
+    raw_text = (message.text or message.caption or "").strip()
+    if raw_text.startswith("/"):
+        return
+
+    bot_id, bot_username = await _get_bot_identity(client)
+    chat_type = getattr(message.chat, "type", None)
+
+    if chat_type == enums.ChatType.PRIVATE:
+        # Avoid hijacking bare Telegram links in DM
+        if raw_text and re.fullmatch(r"https?://t\.me/\S+", raw_text, re.IGNORECASE):
+            return
+        if not raw_text and not message.photo and not message.document:
+            return
+        await _run_ai_request(client, message, bot_username)
+        return
+
+    # In groups: respond when @mentioned or when replying to a bot message
+    mentioned = bool(
+        bot_username and re.search(rf"@{re.escape(bot_username)}\b", raw_text, re.IGNORECASE)
+    )
+    replied_to_bot = bool(
+        message.reply_to_message
+        and message.reply_to_message.from_user
+        and message.reply_to_message.from_user.id == bot_id
+    )
+    if mentioned or replied_to_bot:
+        await _run_ai_request(client, message, bot_username)

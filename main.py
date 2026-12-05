@@ -162,6 +162,8 @@ async def register_bot_commands(bot):
         BotCommand("pinstatus", "Check Pinterest downloader readiness"),
         BotCommand("epub2pdf", "Convert an EPUB book to PDF"),
         BotCommand("pdf2img", "Convert PDF pages or extract images"),
+        BotCommand("ask", "Ask AI about a screenshot, PDF, or question"),
+        BotCommand("aiclear", "Clear AI chat memory"),
         BotCommand("logs", "Download recent bot logs (owner)"),
         BotCommand("allowuser", "Authorize an extra user (owner)"),
         BotCommand("revokeuser", "Revoke an extra user (owner)"),

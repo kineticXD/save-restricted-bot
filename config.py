@@ -32,3 +32,8 @@ MAX_FLOOD_SLEEP = max(10, int(os.environ.get("MAX_FLOOD_SLEEP", 120) or 120))
 MAX_CONCURRENT_TRANSFERS = max(1, int(os.environ.get("MAX_CONCURRENT_TRANSFERS", 1) or 1))
 LOG_FORMAT = os.environ.get("LOG_FORMAT", "text").strip().lower()
 WEB_AUTH_TOKEN = os.environ.get("WEB_AUTH_TOKEN", "").strip()
+
+# Optional Gemini AI configuration (free tier via Google AI Studio)
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+GEMINI_MAX_FILE_MB = max(1, int(os.environ.get("GEMINI_MAX_FILE_MB", 45) or 45))
