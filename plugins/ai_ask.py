@@ -1,5 +1,10 @@
 """Gemini Vision & PDF AI Assistant plugin for Waguri (save-restricted-bot).
 
+Optimized for minimum latency:
+  - Immediate placeholder reply + live streaming edits from Gemini
+  - Low-latency thinking_budget=0 (configurable via GEMINI_THINKING_BUDGET)
+  - Fast image downscaling (>1.5 MB) to speed up multimodal uploads
+
 Supports:
   - /ask [prompt] (with attached or replied-to screenshot, photo, PDF, or text file)
   - /aiclear (clears per-chat AI conversation memory)
@@ -22,7 +27,7 @@ from dataclasses import dataclass, field
 
 from PIL import Image
 from pyrogram import Client, enums, filters
-from pyrogram.errors import BadRequest
+from pyrogram.errors import BadRequest, FloodWait, MessageNotModified
 from pyrogram.types import Message
 
 from config import GEMINI_API_KEY, GEMINI_MAX_FILE_MB, GEMINI_MODEL
@@ -39,13 +44,18 @@ logger = logging.getLogger(__name__)
 
 TELEGRAM_MAX_LENGTH = 4000
 MAX_INLINE_BYTES = 18 * 1024 * 1024
+MAX_IMAGE_UPLOAD_BYTES = int(1.5 * 1024 * 1024)
+MAX_IMAGE_DIM = 2048
+STREAM_EDIT_INTERVAL = 0.9
+THINKING_BUDGET = int(os.environ.get("GEMINI_THINKING_BUDGET", "0") or 0)
+
 TEXT_EXTENSIONS = {
     ".txt", ".md", ".csv", ".json", ".py", ".js", ".ts",
     ".html", ".css", ".yaml", ".yml", ".xml", ".log",
 }
 SUPPORTED_IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
 
-SYSTEM_INSTRUCTION = """You are a sharp, thorough, and reliable AI assistant inside Telegram.
+SYSTEM_INSTRUCTION = """You are a sharp, fast, and thorough AI assistant inside Telegram.
 Your core strengths are reading screenshots, photos, and PDF documents directly and following user instructions to the letter.
 
 Strict operating rules:
@@ -242,15 +252,37 @@ def split_text_chunks(text: str, max_length: int = TELEGRAM_MAX_LENGTH) -> list[
 
 
 def _normalize_image_bytes(data: bytes, mime_type: str) -> tuple[bytes, str]:
-    if mime_type in ("image/jpeg", "image/png", "image/webp"):
+    needs_convert = mime_type not in ("image/jpeg", "image/png", "image/webp")
+    needs_shrink = len(data) > MAX_IMAGE_UPLOAD_BYTES
+    if not needs_convert and not needs_shrink:
         return data, mime_type
+
     with Image.open(io.BytesIO(data)) as img:
+        if max(img.size) > MAX_IMAGE_DIM:
+            img.thumbnail((MAX_IMAGE_DIM, MAX_IMAGE_DIM), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        img.convert("RGB").save(buf, format="PNG")
-        return buf.getvalue(), "image/png"
+        img.convert("RGB").save(buf, format="JPEG", quality=88, optimize=True)
+        return buf.getvalue(), "image/jpeg"
 
 
-def _generate_sync(prompt: str, attachments: list[_Attachment], history: list[_ChatTurn]) -> str:
+def _build_gen_config(include_thinking: bool) -> genai_types.GenerateContentConfig:
+    kwargs: dict = {
+        "system_instruction": SYSTEM_INSTRUCTION,
+        "temperature": 0.3,
+        "max_output_tokens": 4096,
+    }
+    if include_thinking and hasattr(genai_types, "ThinkingConfig"):
+        kwargs["thinking_config"] = genai_types.ThinkingConfig(thinking_budget=THINKING_BUDGET)
+    return genai_types.GenerateContentConfig(**kwargs)
+
+
+def _stream_sync(
+    prompt: str,
+    attachments: list[_Attachment],
+    history: list[_ChatTurn],
+    loop: asyncio.AbstractEventLoop,
+    queue: asyncio.Queue[tuple[str, str | Exception | None]],
+) -> None:
     client = _get_gemini_client()
     contents: list[genai_types.Content] = []
     for turn in history:
@@ -291,43 +323,40 @@ def _generate_sync(prompt: str, attachments: list[_Attachment], history: list[_C
         user_parts.append(genai_types.Part.from_text(text=prompt))
         contents.append(genai_types.Content(role="user", parts=user_parts))
 
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=contents,
-            config=genai_types.GenerateContentConfig(
-                system_instruction=SYSTEM_INSTRUCTION,
-                temperature=0.3,
-                max_output_tokens=4096,
-            ),
-        )
-        text = (response.text or "").strip()
-        return text or "I received the input, but Gemini returned an empty response."
+        try:
+            stream = client.models.generate_content_stream(
+                model=GEMINI_MODEL,
+                contents=contents,
+                config=_build_gen_config(include_thinking=True),
+            )
+            for chunk in stream:
+                part_text = getattr(chunk, "text", None) or ""
+                if part_text:
+                    loop.call_soon_threadsafe(queue.put_nowait, ("chunk", part_text))
+        except Exception as exc:
+            # If the selected model rejects thinking_budget, retry once without thinking_config
+            if "thinking" in str(exc).lower():
+                stream = client.models.generate_content_stream(
+                    model=GEMINI_MODEL,
+                    contents=contents,
+                    config=_build_gen_config(include_thinking=False),
+                )
+                for chunk in stream:
+                    part_text = getattr(chunk, "text", None) or ""
+                    if part_text:
+                        loop.call_soon_threadsafe(queue.put_nowait, ("chunk", part_text))
+            else:
+                raise
+
+        loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+    except Exception as exc:
+        loop.call_soon_threadsafe(queue.put_nowait, ("error", exc))
     finally:
         for fname in uploaded_files:
             try:
                 client.files.delete(name=fname)
             except Exception:
                 pass
-
-
-async def _generate_with_retry(
-    prompt: str, attachments: list[_Attachment], history: list[_ChatTurn]
-) -> str:
-    delay = 2.0
-    for attempt in range(1, 4):
-        try:
-            return await asyncio.to_thread(_generate_sync, prompt, attachments, history)
-        except Exception as exc:
-            msg = str(exc).lower()
-            is_transient = any(
-                k in msg for k in ("429", "503", "500", "resource_exhausted", "overloaded", "timeout")
-            )
-            if not is_transient or attempt == 3:
-                raise
-            logger.warning("Transient Gemini error (attempt %d/3): %s", attempt, exc)
-            await asyncio.sleep(delay)
-            delay *= 2
-    raise RuntimeError("Gemini request failed.")
 
 
 async def _get_bot_identity(client: Client) -> tuple[int, str | None]:
@@ -393,34 +422,41 @@ async def _download_media_bytes(client: Client, msg: Message, max_bytes: int) ->
     return attachments, text_snippets
 
 
-async def _keep_typing(client: Client, chat_id: int, stop_event: asyncio.Event) -> None:
-    while not stop_event.is_set():
-        try:
-            await client.send_chat_action(chat_id, enums.ChatAction.TYPING)
-        except Exception:
-            pass
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=4.0)
-        except asyncio.TimeoutError:
-            continue
+async def _safe_edit(status_msg: Message, text: str, parse_mode: enums.ParseMode) -> None:
+    try:
+        await status_msg.edit_text(text, parse_mode=parse_mode)
+    except MessageNotModified:
+        pass
+    except FloodWait as fw:
+        await asyncio.sleep(min(float(getattr(fw, "value", 2) or 2), 5.0))
+    except BadRequest:
+        if parse_mode != enums.ParseMode.DISABLED:
+            try:
+                await status_msg.edit_text(text, parse_mode=enums.ParseMode.DISABLED)
+            except Exception:
+                pass
 
 
-async def _send_formatted_reply(message: Message, markdown_text: str) -> None:
+async def _finalize_streamed_reply(
+    status_msg: Message, original_msg: Message, markdown_text: str
+) -> None:
     html_text = markdown_to_telegram_html(markdown_text)
     chunks = split_text_chunks(html_text)
     for idx, chunk in enumerate(chunks):
         try:
             if idx == 0:
-                await message.reply_text(chunk, parse_mode=enums.ParseMode.HTML)
+                await status_msg.edit_text(chunk, parse_mode=enums.ParseMode.HTML)
             else:
-                await message.chat.send_message(chunk, parse_mode=enums.ParseMode.HTML)
+                await original_msg.chat.send_message(chunk, parse_mode=enums.ParseMode.HTML)
+        except MessageNotModified:
+            pass
         except BadRequest as err:
-            logger.warning("HTML send failed (%s); falling back to plain text.", err)
+            logger.warning("HTML finalize failed (%s); falling back to plain text.", err)
             for p_idx, p_chunk in enumerate(split_text_chunks(markdown_text)):
                 if idx == 0 and p_idx == 0:
-                    await message.reply_text(p_chunk, parse_mode=enums.ParseMode.DISABLED)
+                    await _safe_edit(status_msg, p_chunk, enums.ParseMode.DISABLED)
                 else:
-                    await message.chat.send_message(p_chunk, parse_mode=enums.ParseMode.DISABLED)
+                    await original_msg.chat.send_message(p_chunk, parse_mode=enums.ParseMode.DISABLED)
             return
 
 
@@ -435,6 +471,9 @@ async def _run_ai_request(client: Client, message: Message, bot_username: str | 
     raw_text = message.text or message.caption or ""
     user_prompt = strip_bot_mention(raw_text, bot_username)
     max_bytes = GEMINI_MAX_FILE_MB * 1024 * 1024
+
+    # Send immediate feedback so the user sees instant response (<0.3s)
+    status_msg = await message.reply_text("⚡ Reading...", parse_mode=enums.ParseMode.DISABLED)
 
     attachments: list[_Attachment] = []
     text_snippets: list[str] = []
@@ -453,17 +492,18 @@ async def _run_ai_request(client: Client, message: Message, bot_username: str | 
             if replied_text:
                 text_snippets.append(f"[Replied-to message text]\n{replied_text}")
     except ValueError as err:
-        await message.reply_text(str(err), parse_mode=enums.ParseMode.DISABLED)
+        await _safe_edit(status_msg, str(err), enums.ParseMode.DISABLED)
         return
     except Exception as err:
         logger.exception("Failed to download Telegram media for /ask: %s", err)
-        await message.reply_text("Could not download the attached file from Telegram.")
+        await _safe_edit(status_msg, "Could not download the attached file from Telegram.", enums.ParseMode.DISABLED)
         return
 
     if not user_prompt and not attachments and not text_snippets:
-        await message.reply_text(
+        await _safe_edit(
+            status_msg,
             "Reply to a screenshot/PDF with `/ask your question` or send a photo/PDF with a prompt.",
-            parse_mode=enums.ParseMode.MARKDOWN,
+            enums.ParseMode.MARKDOWN,
         )
         return
 
@@ -480,22 +520,47 @@ async def _run_ai_request(client: Client, message: Message, bot_username: str | 
     )
 
     chat_id = message.chat.id
-    stop_typing = asyncio.Event()
-    typing_task = asyncio.create_task(_keep_typing(client, chat_id, stop_typing))
+    history = _MEMORY.get_history(chat_id)
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[tuple[str, str | Exception | None]] = asyncio.Queue()
+
+    stream_task = asyncio.create_task(
+        asyncio.to_thread(_stream_sync, full_prompt, attachments, history, loop, queue)
+    )
+
+    accumulated: list[str] = []
+    last_edit_ts = 0.0
+    last_rendered = ""
 
     try:
-        history = _MEMORY.get_history(chat_id)
-        reply_text = await _generate_with_retry(full_prompt, attachments, history)
+        while True:
+            kind, payload = await queue.get()
+            if kind == "chunk":
+                accumulated.append(str(payload))
+                now = time.monotonic()
+                current_text = "".join(accumulated).strip()
+                if (
+                    current_text
+                    and current_text != last_rendered
+                    and (now - last_edit_ts >= STREAM_EDIT_INTERVAL or not last_rendered)
+                ):
+                    preview = current_text[:TELEGRAM_MAX_LENGTH - 8] + " ▌" if len(current_text) > TELEGRAM_MAX_LENGTH - 8 else current_text + " ▌"
+                    await _safe_edit(status_msg, preview, enums.ParseMode.DISABLED)
+                    last_edit_ts = time.monotonic()
+                    last_rendered = current_text
+            elif kind == "done":
+                break
+            elif kind == "error":
+                raise payload  # type: ignore[misc]
     except Exception as err:
         logger.exception("Gemini AI error: %s", err)
-        await message.reply_text(
-            f"AI request failed: {err}",
-            parse_mode=enums.ParseMode.DISABLED,
-        )
+        await _safe_edit(status_msg, f"AI request failed: {err}", enums.ParseMode.DISABLED)
         return
     finally:
-        stop_typing.set()
-        typing_task.cancel()
+        if not stream_task.done():
+            await stream_task
+
+    final_text = "".join(accumulated).strip() or "I received the input, but Gemini returned an empty response."
 
     mem_note = (
         f"[Attached: {', '.join(a.filename for a in attachments)}] {user_prompt}"
@@ -503,9 +568,9 @@ async def _run_ai_request(client: Client, message: Message, bot_username: str | 
         else user_prompt
     )
     _MEMORY.append(chat_id, "user", mem_note)
-    _MEMORY.append(chat_id, "model", reply_text)
+    _MEMORY.append(chat_id, "model", final_text)
 
-    await _send_formatted_reply(message, reply_text)
+    await _finalize_streamed_reply(status_msg, message, final_text)
 
 
 @Client.on_message(filters.command("ask") & authorized_filter())
@@ -530,7 +595,6 @@ async def ai_mention_or_dm_handler(client: Client, message: Message) -> None:
     chat_type = getattr(message.chat, "type", None)
 
     if chat_type == enums.ChatType.PRIVATE:
-        # Avoid hijacking bare Telegram links in DM
         if raw_text and re.fullmatch(r"https?://t\.me/\S+", raw_text, re.IGNORECASE):
             return
         if not raw_text and not message.photo and not message.document:
@@ -538,7 +602,6 @@ async def ai_mention_or_dm_handler(client: Client, message: Message) -> None:
         await _run_ai_request(client, message, bot_username)
         return
 
-    # In groups: respond when @mentioned or when replying to a bot message
     mentioned = bool(
         bot_username and re.search(rf"@{re.escape(bot_username)}\b", raw_text, re.IGNORECASE)
     )
