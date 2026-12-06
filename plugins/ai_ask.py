@@ -1,9 +1,10 @@
-"""Groq + Gemini Vision & PDF AI Assistant plugin for Waguri (save-restricted-bot).
+"""Multi-Provider Vision & PDF AI Assistant plugin for Waguri (save-restricted-bot).
 
-Hybrid routing for maximum speed & accuracy:
-  - Groq (Llama 4 Scout) for near-instant text & screenshot/image replies
-  - Gemini for native PDF reading (with PyMuPDF text fallback for Groq-only setups)
-  - Automatic retry + cross-provider fallback if either API hits a temporary error
+Smart routing for maximum speed & reliability:
+  - Text-only: DeepSeek / OpenRouter (free :free DeepSeek) -> Groq -> Gemini
+  - Screenshots / Images: Groq (Llama 4 Scout) -> Gemini
+  - PDFs: Gemini (native PDF) -> Groq (PyMuPDF text fallback)
+  - Snappy UX: sends a single clean message if reply finishes <1.2s; streams live if longer.
 """
 from __future__ import annotations
 
@@ -26,8 +27,25 @@ from pyrogram import Client, enums, filters
 from pyrogram.errors import BadRequest, FloodWait, MessageNotModified
 from pyrogram.types import Message
 
-from config import GEMINI_API_KEY, GEMINI_MAX_FILE_MB, GEMINI_MODEL, GROQ_API_KEY, GROQ_MODEL
+from config import GEMINI_API_KEY, GEMINI_MAX_FILE_MB, GEMINI_MODEL
 from plugins.helpers import authorized_filter
+
+try:
+    from config import GROQ_API_KEY, GROQ_MODEL
+except Exception:
+    GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+    GROQ_MODEL = (
+        os.environ.get("GROQ_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct").strip()
+        or "meta-llama/llama-4-scout-17b-16e-instruct"
+    )
+
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODEL = (
+    os.environ.get("OPENROUTER_MODEL", "deepseek/deepseek-chat-v3-0324:free").strip()
+    or "deepseek/deepseek-chat-v3-0324:free"
+)
+DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
 
 try:
     import httpx
@@ -56,6 +74,7 @@ MAX_INLINE_BYTES = 18 * 1024 * 1024
 MAX_IMAGE_UPLOAD_BYTES = int(1.5 * 1024 * 1024)
 MAX_IMAGE_DIM = 2048
 STREAM_EDIT_INTERVAL = 0.75
+PLACEHOLDER_DELAY_SECONDS = 1.2
 AI_MAX_TOKENS = max(256, int(os.environ.get("AI_MAX_TOKENS", "4096") or 4096))
 THINKING_BUDGET = int(os.environ.get("GEMINI_THINKING_BUDGET", "0") or 0)
 FALLBACK_MODELS = [
@@ -63,7 +82,10 @@ FALLBACK_MODELS = [
     for m in os.environ.get("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash,gemini-2.0-flash").split(",")
     if m.strip()
 ]
+
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
+DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
 
 TEXT_EXTENSIONS = {
     ".txt", ".md", ".csv", ".json", ".py", ".js", ".ts",
@@ -139,7 +161,12 @@ class _ConversationMemory:
 _MEMORY = _ConversationMemory()
 _GEMINI_CLIENT = None
 _BOT_IDENTITY_CACHE: dict[int, tuple[int, str | None]] = {}
-_LAST_RUN_INFO: dict[str, str] = {"provider": "none", "model": "-", "elapsed": "-", "note": "No AI requests yet"}
+_LAST_RUN_INFO: dict[str, str] = {
+    "provider": "none",
+    "model": "-",
+    "elapsed": "-",
+    "note": "No AI requests yet",
+}
 
 
 def _get_gemini_client():
@@ -301,7 +328,7 @@ def _extract_pdf_text_sync(pdf_bytes: bytes, max_chars: int = 45000) -> str:
     return combined[:max_chars]
 
 
-def build_groq_messages(
+def build_openai_messages(
     prompt: str,
     attachments: list[_Attachment],
     history: list[_ChatTurn],
@@ -349,35 +376,46 @@ def build_groq_messages(
     return messages
 
 
-def _stream_groq_sync(
+# Backward-compatible alias for tests
+build_groq_messages = build_openai_messages
+
+
+def _stream_openai_compat_sync(
+    provider_name: str,
+    api_url: str,
+    api_key: str,
+    model_name: str,
     prompt: str,
     attachments: list[_Attachment],
     history: list[_ChatTurn],
     loop: asyncio.AbstractEventLoop,
     queue: asyncio.Queue[tuple[str, str | Exception | None]],
+    extra_headers: dict[str, str] | None = None,
 ) -> None:
     if httpx is None:
         raise RuntimeError("httpx is not installed.")
-    if not GROQ_API_KEY:
-        raise RuntimeError("GROQ_API_KEY is not configured.")
+    if not api_key:
+        raise RuntimeError(f"{provider_name} API key is not configured.")
 
     payload = {
-        "model": GROQ_MODEL,
-        "messages": build_groq_messages(prompt, attachments, history),
+        "model": model_name,
+        "messages": build_openai_messages(prompt, attachments, history),
         "temperature": 0.3,
         "max_tokens": AI_MAX_TOKENS,
         "stream": True,
     }
     headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
+    if extra_headers:
+        headers.update(extra_headers)
 
     with httpx.Client(timeout=60.0) as client:
-        with client.stream("POST", GROQ_API_URL, headers=headers, json=payload) as resp:
+        with client.stream("POST", api_url, headers=headers, json=payload) as resp:
             if resp.status_code >= 400:
                 body = resp.read().decode("utf-8", errors="replace")
-                raise RuntimeError(f"Groq API {resp.status_code}: {body[:400]}")
+                raise RuntimeError(f"{provider_name} API {resp.status_code}: {body[:400]}")
 
             for line in resp.iter_lines():
                 if not line or not line.startswith("data:"):
@@ -525,19 +563,38 @@ def _stream_gemini_sync(
 
 
 def select_providers(attachments: list[_Attachment]) -> list[str]:
-    """Choose provider order: Groq first for text/images, Gemini first for PDFs."""
+    """
+    Choose provider order:
+      - PDFs: Gemini (native PDF) -> Groq -> OpenRouter
+      - Images/Screenshots: Groq (vision) -> Gemini
+      - Text-only: DeepSeek -> OpenRouter -> Groq -> Gemini
+    """
     has_pdf = any(att.mime_type == "application/pdf" for att in attachments)
+    has_image = any(att.mime_type.startswith("image/") for att in attachments)
     providers: list[str] = []
+
     if has_pdf:
         if GEMINI_API_KEY:
             providers.append("gemini")
         if GROQ_API_KEY:
             providers.append("groq")
-    else:
+        if OPENROUTER_API_KEY:
+            providers.append("openrouter")
+    elif has_image:
         if GROQ_API_KEY:
             providers.append("groq")
         if GEMINI_API_KEY:
             providers.append("gemini")
+    else:
+        if DEEPSEEK_API_KEY:
+            providers.append("deepseek")
+        if OPENROUTER_API_KEY:
+            providers.append("openrouter")
+        if GROQ_API_KEY:
+            providers.append("groq")
+        if GEMINI_API_KEY:
+            providers.append("gemini")
+
     return providers
 
 
@@ -552,7 +609,7 @@ def _stream_sync(
     if not providers:
         loop.call_soon_threadsafe(
             queue.put_nowait,
-            ("error", RuntimeError("Set GROQ_API_KEY or GEMINI_API_KEY in environment variables.")),
+            ("error", RuntimeError("Set GROQ_API_KEY, OPENROUTER_API_KEY, DEEPSEEK_API_KEY, or GEMINI_API_KEY.")),
         )
         return
 
@@ -561,22 +618,35 @@ def _stream_sync(
     for idx, provider in enumerate(providers):
         t0 = time.monotonic()
         try:
-            if provider == "groq":
-                _stream_groq_sync(prompt, attachments, history, loop, queue)
-                _LAST_RUN_INFO.update({
-                    "provider": "groq",
-                    "model": GROQ_MODEL,
-                    "elapsed": f"{time.monotonic() - t0:.2f}s",
-                    "note": fallback_note or "ok",
-                })
+            if provider == "deepseek":
+                _stream_openai_compat_sync(
+                    "DeepSeek", DEEPSEEK_API_URL, DEEPSEEK_API_KEY, DEEPSEEK_MODEL,
+                    prompt, attachments, history, loop, queue,
+                )
+                model_used = DEEPSEEK_MODEL
+            elif provider == "openrouter":
+                _stream_openai_compat_sync(
+                    "OpenRouter", OPENROUTER_API_URL, OPENROUTER_API_KEY, OPENROUTER_MODEL,
+                    prompt, attachments, history, loop, queue,
+                    extra_headers={"HTTP-Referer": "https://telegram.org", "X-Title": "WaguriBot"},
+                )
+                model_used = OPENROUTER_MODEL
+            elif provider == "groq":
+                _stream_openai_compat_sync(
+                    "Groq", GROQ_API_URL, GROQ_API_KEY, GROQ_MODEL,
+                    prompt, attachments, history, loop, queue,
+                )
+                model_used = GROQ_MODEL
             else:
                 _stream_gemini_sync(prompt, attachments, history, loop, queue)
-                _LAST_RUN_INFO.update({
-                    "provider": "gemini",
-                    "model": GEMINI_MODEL,
-                    "elapsed": f"{time.monotonic() - t0:.2f}s",
-                    "note": fallback_note or "ok",
-                })
+                model_used = GEMINI_MODEL
+
+            _LAST_RUN_INFO.update({
+                "provider": provider,
+                "model": model_used,
+                "elapsed": f"{time.monotonic() - t0:.2f}s",
+                "note": fallback_note or "ok",
+            })
             loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
             return
         except Exception as exc:
@@ -666,15 +736,17 @@ async def _safe_edit(status_msg: Message, text: str, parse_mode: enums.ParseMode
                 pass
 
 
-async def _finalize_streamed_reply(
-    status_msg: Message, original_msg: Message, markdown_text: str
+async def _send_or_edit_final(
+    status_msg: Message | None, original_msg: Message, markdown_text: str
 ) -> None:
     html_text = markdown_to_telegram_html(markdown_text)
     chunks = split_text_chunks(html_text)
     for idx, chunk in enumerate(chunks):
         try:
-            if idx == 0:
+            if idx == 0 and status_msg is not None:
                 await status_msg.edit_text(chunk, parse_mode=enums.ParseMode.HTML)
+            elif idx == 0:
+                await original_msg.reply_text(chunk, parse_mode=enums.ParseMode.HTML)
             else:
                 await original_msg.chat.send_message(chunk, parse_mode=enums.ParseMode.HTML)
         except MessageNotModified:
@@ -682,17 +754,19 @@ async def _finalize_streamed_reply(
         except BadRequest as err:
             logger.warning("HTML finalize failed (%s); falling back to plain text.", err)
             for p_idx, p_chunk in enumerate(split_text_chunks(markdown_text)):
-                if idx == 0 and p_idx == 0:
+                if idx == 0 and p_idx == 0 and status_msg is not None:
                     await _safe_edit(status_msg, p_chunk, enums.ParseMode.DISABLED)
+                elif idx == 0 and p_idx == 0:
+                    await original_msg.reply_text(p_chunk, parse_mode=enums.ParseMode.DISABLED)
                 else:
                     await original_msg.chat.send_message(p_chunk, parse_mode=enums.ParseMode.DISABLED)
             return
 
 
 async def _run_ai_request(client: Client, message: Message, bot_username: str | None) -> None:
-    if not GROQ_API_KEY and not GEMINI_API_KEY:
+    if not any((DEEPSEEK_API_KEY, OPENROUTER_API_KEY, GROQ_API_KEY, GEMINI_API_KEY)):
         await message.reply_text(
-            "No AI key is configured yet. Add GROQ_API_KEY (fastest) or GEMINI_API_KEY in Render and restart.",
+            "No AI key is configured yet. Add GROQ_API_KEY, OPENROUTER_API_KEY, DEEPSEEK_API_KEY, or GEMINI_API_KEY.",
             parse_mode=enums.ParseMode.DISABLED,
         )
         return
@@ -701,7 +775,10 @@ async def _run_ai_request(client: Client, message: Message, bot_username: str | 
     user_prompt = strip_bot_mention(raw_text, bot_username)
     max_bytes = GEMINI_MAX_FILE_MB * 1024 * 1024
 
-    status_msg = await message.reply_text("⚡ Reading...", parse_mode=enums.ParseMode.DISABLED)
+    try:
+        await client.send_chat_action(message.chat.id, enums.ChatAction.TYPING)
+    except Exception:
+        pass
 
     attachments: list[_Attachment] = []
     text_snippets: list[str] = []
@@ -720,18 +797,17 @@ async def _run_ai_request(client: Client, message: Message, bot_username: str | 
             if replied_text:
                 text_snippets.append(f"[Replied-to message text]\n{replied_text}")
     except ValueError as err:
-        await _safe_edit(status_msg, str(err), enums.ParseMode.DISABLED)
+        await message.reply_text(str(err), parse_mode=enums.ParseMode.DISABLED)
         return
     except Exception as err:
         logger.exception("Failed to download Telegram media for /ask: %s", err)
-        await _safe_edit(status_msg, "Could not download the attached file from Telegram.", enums.ParseMode.DISABLED)
+        await message.reply_text("Could not download the attached file from Telegram.")
         return
 
     if not user_prompt and not attachments and not text_snippets:
-        await _safe_edit(
-            status_msg,
+        await message.reply_text(
             "Reply to a screenshot/PDF with `/ask your question` or send a photo/PDF with a prompt.",
-            enums.ParseMode.MARKDOWN,
+            parse_mode=enums.ParseMode.MARKDOWN,
         )
         return
 
@@ -757,36 +833,59 @@ async def _run_ai_request(client: Client, message: Message, bot_username: str | 
     )
 
     accumulated: list[str] = []
+    status_msg: Message | None = None
+    start_ts = time.monotonic()
     last_edit_ts = 0.0
     last_rendered = ""
 
     try:
         while True:
-            kind, payload = await queue.get()
-            if kind == "chunk":
-                accumulated.append(str(payload))
-                now = time.monotonic()
-                current_text = "".join(accumulated).strip()
-                if (
-                    current_text
-                    and current_text != last_rendered
-                    and (now - last_edit_ts >= STREAM_EDIT_INTERVAL or not last_rendered)
-                ):
-                    preview = (
-                        current_text[: TELEGRAM_MAX_LENGTH - 8] + " ▌"
-                        if len(current_text) > TELEGRAM_MAX_LENGTH - 8
-                        else current_text + " ▌"
+            timeout = None if status_msg is not None else max(0.05, PLACEHOLDER_DELAY_SECONDS - (time.monotonic() - start_ts))
+            try:
+                kind, payload = await asyncio.wait_for(queue.get(), timeout=timeout)
+            except asyncio.TimeoutError:
+                # Only show a live-streaming message if the reply takes > 1.2s
+                if status_msg is None:
+                    current_text = "".join(accumulated).strip()
+                    initial_preview = (
+                        (current_text[: TELEGRAM_MAX_LENGTH - 8] + " ▌")
+                        if current_text
+                        else "⚡ Reading..."
                     )
-                    await _safe_edit(status_msg, preview, enums.ParseMode.DISABLED)
+                    status_msg = await message.reply_text(initial_preview, parse_mode=enums.ParseMode.DISABLED)
                     last_edit_ts = time.monotonic()
                     last_rendered = current_text
+                continue
+
+            if kind == "chunk":
+                accumulated.append(str(payload))
+                if status_msg is not None:
+                    now = time.monotonic()
+                    current_text = "".join(accumulated).strip()
+                    if (
+                        current_text
+                        and current_text != last_rendered
+                        and (now - last_edit_ts >= STREAM_EDIT_INTERVAL or not last_rendered)
+                    ):
+                        preview = (
+                            current_text[: TELEGRAM_MAX_LENGTH - 8] + " ▌"
+                            if len(current_text) > TELEGRAM_MAX_LENGTH - 8
+                            else current_text + " ▌"
+                        )
+                        await _safe_edit(status_msg, preview, enums.ParseMode.DISABLED)
+                        last_edit_ts = time.monotonic()
+                        last_rendered = current_text
             elif kind == "done":
                 break
             elif kind == "error":
                 raise payload  # type: ignore[misc]
     except Exception as err:
         logger.exception("AI error: %s", err)
-        await _safe_edit(status_msg, f"AI request failed: {err}", enums.ParseMode.DISABLED)
+        err_text = f"AI request failed: {err}"
+        if status_msg is not None:
+            await _safe_edit(status_msg, err_text, enums.ParseMode.DISABLED)
+        else:
+            await message.reply_text(err_text, parse_mode=enums.ParseMode.DISABLED)
         return
     finally:
         if not stream_task.done():
@@ -802,7 +901,7 @@ async def _run_ai_request(client: Client, message: Message, bot_username: str | 
     _MEMORY.append(chat_id, "user", mem_note)
     _MEMORY.append(chat_id, "model", final_text)
 
-    await _finalize_streamed_reply(status_msg, message, final_text)
+    await _send_or_edit_final(status_msg, message, final_text)
 
 
 @Client.on_message(filters.command("ask") & authorized_filter())
@@ -819,10 +918,14 @@ async def aiclear_command(client: Client, message: Message) -> None:
 
 @Client.on_message(filters.command("aistatus") & authorized_filter())
 async def aistatus_command(client: Client, message: Message) -> None:
+    ds_state = f"✅ Set (<code>{html.escape(DEEPSEEK_MODEL)}</code>)" if DEEPSEEK_API_KEY else "❌ Not set"
+    or_state = f"✅ Set (<code>{html.escape(OPENROUTER_MODEL)}</code>)" if OPENROUTER_API_KEY else "❌ Not set"
     groq_state = f"✅ Set (<code>{html.escape(GROQ_MODEL)}</code>)" if GROQ_API_KEY else "❌ Not set"
     gemini_state = f"✅ Set (<code>{html.escape(GEMINI_MODEL)}</code>)" if GEMINI_API_KEY else "❌ Not set"
     status_text = (
         "<b>AI Engine Status</b>\n"
+        f"• <b>DeepSeek (text):</b> {ds_state}\n"
+        f"• <b>OpenRouter (free DeepSeek text):</b> {or_state}\n"
         f"• <b>Groq (fast text/screenshots):</b> {groq_state}\n"
         f"• <b>Gemini (PDFs &amp; fallback):</b> {gemini_state}\n\n"
         "<b>Last Request:</b>\n"
