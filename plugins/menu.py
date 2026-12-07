@@ -148,7 +148,8 @@ async def menu_callback(client: Client, query: CallbackQuery):
             "• `/igdl URL [best|720p|audio]` downloads Instagram Reels, Videos & Carousels.\n"
             "• `/pindl URL` downloads Pinterest videos & pictures (no /settarget needed in DM).\n"
             "• `/epub2pdf` converts a replied .epub file to PDF.\n"
-            "• `/pdf2img [1-5|images|zip]` converts PDF pages or extracts embedded images.\n\n"
+            "• `/pdf2img [1-5|images|zip]` converts PDF pages or extracts embedded images.\n"
+            "• `/redditdl URL` downloads Reddit videos, photos, GIFs & galleries.\n\n"
             "Open `/help` for the complete command list.",
         ),
     }

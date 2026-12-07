@@ -7,6 +7,7 @@ Commands (authorized users / owner):
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import html
 import logging
@@ -122,6 +123,37 @@ def _render_pdf_pages_sync(pdf_path: Path, out_dir: Path, page_spec: str, limit:
             pix.save(str(out_img), output="jpeg", jpg_quality=90)
             out_files.append(out_img)
     return total, out_files
+
+
+
+def _render_pdf_to_zip_sync(
+    pdf_path: Path,
+    zip_path: Path,
+    page_spec: str,
+    progress_state: dict[str, str],
+) -> tuple[int, int]:
+    """Stream-render PDF pages into a ZIP one page at a time to keep RAM tiny."""
+    if fitz is None:
+        raise RuntimeError("PyMuPDF (pymupdf) is not installed. Rebuild with updated requirements.txt.")
+    rendered = 0
+    with fitz.open(str(pdf_path)) as doc:
+        total = len(doc)
+        indices = parse_page_range(page_spec, total)
+        # Use lighter DPI on large PDFs to avoid container OOM
+        dpi = min(RENDER_DPI, 130) if len(indices) > 40 else RENDER_DPI
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for pos, idx in enumerate(indices, start=1):
+                page = doc.load_page(idx)
+                pix = page.get_pixmap(dpi=dpi, alpha=False)
+                img_bytes = pix.tobytes(output="jpeg", jpg_quality=85)
+                zf.writestr(f"page_{idx + 1:04d}.jpg", img_bytes)
+                rendered += 1
+                del pix, img_bytes
+                if pos % 10 == 0 or pos == len(indices):
+                    progress_state["text"] = f"Rendering page {pos}/{len(indices)} into ZIP ({dpi} DPI)..."
+                if pos % 20 == 0:
+                    gc.collect()
+    return total, rendered
 
 
 def _extract_pdf_images_sync(pdf_path: Path, out_dir: Path, page_spec: str = "all") -> tuple[int, list[Path]]:
@@ -285,8 +317,43 @@ async def _run_pdf2img_job(
                 await status_box.update("📷 Extracting embedded images from PDF...", force=True)
                 total_pages, files = await asyncio.to_thread(_extract_pdf_images_sync, Path(downloaded), out_dir, page_spec or "all")
             elif mode == "zip":
-                await status_box.update("📦 Rendering all PDF pages into ZIP...", force=True)
-                total_pages, files = await asyncio.to_thread(_render_pdf_pages_sync, Path(downloaded), out_dir, page_spec or "all", None)
+                zip_path = temp_dir / f"{stem}_pages.zip"
+                progress_state = {"text": "Rendering PDF pages into ZIP..."}
+                await status_box.update("📦 Rendering PDF pages into ZIP...", force=True)
+                z_task = asyncio.create_task(
+                    asyncio.to_thread(_render_pdf_to_zip_sync, Path(downloaded), zip_path, page_spec or "all", progress_state)
+                )
+                last_z = ""
+                while not z_task.done():
+                    await asyncio.sleep(2.5)
+                    cur = progress_state.get("text", "")
+                    if cur and cur != last_z:
+                        last_z = cur
+                        await status_box.update(f"📦 {cur}")
+                total_pages, rendered_count = await z_task
+
+                async def on_zip_upload(text: str):
+                    await status_box.update(text)
+
+                zip_progress = _progress_cb(on_zip_upload, f"⬆️ Uploading {zip_path.name}")
+                await status_box.update(
+                    f"⬆️ Uploading ZIP ({rendered_count} pages, {zip_path.stat().st_size / (1024*1024):.1f} MB)...",
+                    force=True,
+                )
+                await safe_execute(
+                    client.send_document,
+                    chat_id=target_chat,
+                    document=str(zip_path),
+                    caption=f"📦 {stem} — {rendered_count} page(s) (from {total_pages} pages)",
+                    parse_mode=ParseMode.DISABLED,
+                    message_thread_id=thread_id,
+                    progress=zip_progress,
+                )
+                await status_box.update(
+                    f"✅ Sent ZIP with <b>{rendered_count}</b> rendered pages from <b>{html.escape(orig_name)}</b>.",
+                    force=True,
+                )
+                return
             else:
                 await status_box.update("🖼 Rendering PDF pages to images...", force=True)
                 total_pages, files = await asyncio.to_thread(_render_pdf_pages_sync, Path(downloaded), out_dir, page_spec or "all", MAX_RENDER_PAGES)

@@ -98,9 +98,7 @@ async def help_handler(client: Client, message: Message):
         "<code>/pindl URL</code> (or <code>/pin URL</code>) — download Pinterest videos &amp; pictures\n"
         "<code>/epub2pdf</code> — reply to an .epub file to convert it to PDF\n"
         "<code>/pdf2img [1-5|images|zip]</code> — reply to a .pdf to render pages or extract images\n"
-        "<code>/ask [prompt]</code> — read &amp; answer any screenshot, PDF, or question\n"
-        "<code>/aiclear</code> — clear AI conversation memory\n"
-        "<code>/aistatus</code> — check active AI provider (Groq/Gemini) &amp; speed\n\n"
+        "<code>/redditdl URL</code> (or <code>/reddit URL</code>) — download Reddit videos, photos &amp; galleries\n\n"
         "Use double quotes around titles or filenames that contain spaces."
     )
     await message.reply_text(text, parse_mode=enums.ParseMode.HTML)
