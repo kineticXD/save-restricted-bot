@@ -132,29 +132,37 @@ def _render_pdf_to_zip_sync(
     page_spec: str,
     progress_state: dict[str, str],
 ) -> tuple[int, int]:
-    """Stream-render PDF pages into a ZIP one page at a time to keep RAM tiny."""
+    """Stream-render PDF pages into a ZIP in 25-page chunks, flushing MuPDF's
+    C-level object store so large 100MB+ PDFs never hit container OOM."""
     if fitz is None:
         raise RuntimeError("PyMuPDF (pymupdf) is not installed. Rebuild with updated requirements.txt.")
+    with fitz.open(str(pdf_path)) as probe:
+        total = len(probe)
+    indices = parse_page_range(page_spec, total)
+    dpi = min(RENDER_DPI, 120) if len(indices) > 40 else RENDER_DPI
     rendered = 0
-    with fitz.open(str(pdf_path)) as doc:
-        total = len(doc)
-        indices = parse_page_range(page_spec, total)
-        # Use lighter DPI on large PDFs to avoid container OOM
-        dpi = min(RENDER_DPI, 130) if len(indices) > 40 else RENDER_DPI
-        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for pos, idx in enumerate(indices, start=1):
-                page = doc.load_page(idx)
-                pix = page.get_pixmap(dpi=dpi, alpha=False)
-                img_bytes = pix.tobytes(output="jpeg", jpg_quality=85)
-                zf.writestr(f"page_{idx + 1:04d}.jpg", img_bytes)
-                rendered += 1
-                del pix, img_bytes
-                if pos % 10 == 0 or pos == len(indices):
-                    progress_state["text"] = f"Rendering page {pos}/{len(indices)} into ZIP ({dpi} DPI)..."
-                if pos % 20 == 0:
-                    gc.collect()
-    return total, rendered
+    chunk_size = 25
 
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+        for chunk_start in range(0, len(indices), chunk_size):
+            chunk = indices[chunk_start : chunk_start + chunk_size]
+            with fitz.open(str(pdf_path)) as doc:
+                for offset, idx in enumerate(chunk, start=1):
+                    pos = chunk_start + offset
+                    page = doc.load_page(idx)
+                    pix = page.get_pixmap(dpi=dpi, alpha=False)
+                    img_bytes = pix.tobytes(output="jpeg", jpg_quality=82)
+                    zf.writestr(f"page_{idx + 1:04d}.jpg", img_bytes)
+                    rendered += 1
+                    del pix, img_bytes
+                    if pos % 5 == 0 or pos == len(indices):
+                        progress_state["text"] = f"Rendering page {pos}/{len(indices)} into ZIP ({dpi} DPI)..."
+            try:
+                fitz.TOOLS.store_shrink(100)
+            except Exception:
+                pass
+            gc.collect()
+    return total, rendered
 
 def _extract_pdf_images_sync(pdf_path: Path, out_dir: Path, page_spec: str = "all") -> tuple[int, list[Path]]:
     """Extract embedded images from a PDF, deduplicated by xref."""
