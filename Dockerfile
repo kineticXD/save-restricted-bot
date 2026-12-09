@@ -22,6 +22,7 @@ RUN npm ci && npx tsc && rm -rf /opt/bgutil-ytdlp-pot-provider/.git
 FROM python:3.12-slim-bookworm
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    OMP_THREAD_LIMIT=1 \
     YTDL_POT_PROVIDER_URL=http://127.0.0.1:4416 \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 

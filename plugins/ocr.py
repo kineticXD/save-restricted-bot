@@ -17,6 +17,9 @@ import tempfile
 import time
 from pathlib import Path
 
+# Prevent Tesseract 5 OpenMP thread thrashing / hangs in single-vCPU Docker containers
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+
 from pyrogram import Client, filters
 from pyrogram.enums import ParseMode
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
@@ -38,7 +41,7 @@ _OCR_CANCEL_EVENTS: dict[int, asyncio.Event] = {}
 _PENDING_OCR_JOBS: dict[str, tuple[int, int, int, str, float]] = {}
 _PENDING_TTL_SECONDS = 900.0
 OCR_LANG = os.environ.get("OCR_LANG", "eng").strip() or "eng"
-OCR_DPI = max(120, min(300, int(os.environ.get("OCR_DPI", "220") or 220)))
+OCR_MAX_DIM = max(1100, min(2400, int(os.environ.get("OCR_MAX_DIM", "1800") or 1800)))
 
 
 def _prune_pending_ocr() -> None:
@@ -96,6 +99,16 @@ def _find_ocr_source(message: Message) -> tuple[Message | None, str, str]:
     return None, "", ""
 
 
+def _render_pixmap_capped(page, max_dim: int):
+    """Render page to an RGB pixmap with longest side capped at max_dim pixels."""
+    rect = page.rect
+    longest = max(float(rect.width), float(rect.height), 1.0)
+    zoom = max(1.0, min(2.5, float(max_dim) / longest))
+    if longest * zoom > max_dim:
+        zoom = float(max_dim) / longest
+    return page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+
+
 def _ocr_image_to_pdf_sync(img_path: Path, out_pdf_path: Path, lang: str) -> int:
     """Convert a single image into a 1-page searchable PDF with selectable text."""
     if fitz is None:
@@ -103,10 +116,7 @@ def _ocr_image_to_pdf_sync(img_path: Path, out_pdf_path: Path, lang: str) -> int
     tessdata = find_tessdata_dir()
     with fitz.open(str(img_path)) as img_doc:
         page = img_doc[0]
-        # Scale up small images to ~220 DPI equivalent for sharper OCR
-        rect = page.rect
-        zoom = max(1.0, min(2.5, 1600.0 / max(rect.width, rect.height, 1.0)))
-        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+        pix = _render_pixmap_capped(page, OCR_MAX_DIM)
         kwargs = {"language": lang}
         if tessdata:
             kwargs["tessdata"] = tessdata
@@ -124,9 +134,7 @@ def _ocr_image_to_text_sync(img_path: Path, lang: str) -> str:
     tessdata = find_tessdata_dir()
     with fitz.open(str(img_path)) as img_doc:
         page = img_doc[0]
-        rect = page.rect
-        zoom = max(1.0, min(2.5, 1600.0 / max(rect.width, rect.height, 1.0)))
-        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+        pix = _render_pixmap_capped(page, OCR_MAX_DIM)
         kwargs = {"language": lang}
         if tessdata:
             kwargs["tessdata"] = tessdata
@@ -145,7 +153,7 @@ def _ocr_pdf_to_searchable_sync(
     progress_state: dict[str, str],
 ) -> tuple[int, int, int]:
     """Make a PDF fully searchable/selectable, running OCR on pages lacking text.
-    Processes in 15-page chunks with store_shrink to prevent OOM."""
+    Processes in 10-page chunks saved to disk with store_shrink to prevent OOM."""
     if fitz is None:
         raise RuntimeError("PyMuPDF is not installed.")
     tessdata = find_tessdata_dir()
@@ -156,44 +164,76 @@ def _ocr_pdf_to_searchable_sync(
         raise ValueError("No valid pages matched that range.")
 
     ocr_pages = 0
-    chunk_size = 15
-    dpi = min(OCR_DPI, 170) if len(indices) > 30 else OCR_DPI
-    out_doc = fitz.open()
+    kept_pages = 0
+    chunk_size = 10
+    max_dim = min(OCR_MAX_DIM, 1550) if len(indices) > 25 else OCR_MAX_DIM
+    started = time.monotonic()
+    part_paths: list[Path] = []
+    parts_dir = out_pdf_path.parent / "_ocr_parts"
+    parts_dir.mkdir(parents=True, exist_ok=True)
+
     try:
-        for chunk_start in range(0, len(indices), chunk_size):
+        for chunk_num, chunk_start in enumerate(range(0, len(indices), chunk_size)):
             chunk = indices[chunk_start : chunk_start + chunk_size]
-            with fitz.open(str(pdf_path)) as src_doc:
-                for offset, idx in enumerate(chunk, start=1):
-                    if cancel_event.is_set():
-                        raise RuntimeError("Cancelled by user.")
-                    pos = chunk_start + offset
-                    page = src_doc.load_page(idx)
-                    existing = page.get_text("text").strip()
-                    # If the page already has meaningful selectable text, copy it directly;
-                    # otherwise render & OCR it so every word becomes selectable.
-                    if len(existing) >= 30:
-                        out_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
-                    else:
-                        pix = page.get_pixmap(dpi=dpi, alpha=False)
-                        kwargs = {"language": lang}
-                        if tessdata:
-                            kwargs["tessdata"] = tessdata
-                        ocr_bytes = pix.pdfocr_tobytes(**kwargs)
-                        del pix
-                        with fitz.open("pdf", ocr_bytes) as one_page_doc:
-                            out_doc.insert_pdf(one_page_doc)
-                        ocr_pages += 1
-                    if pos % 3 == 0 or pos == len(indices):
-                        progress_state["text"] = f"OCR processing page {pos}/{len(indices)}..."
+            chunk_doc = fitz.open()
+            try:
+                with fitz.open(str(pdf_path)) as src_doc:
+                    for offset, idx in enumerate(chunk, start=1):
+                        if cancel_event.is_set():
+                            raise RuntimeError("Cancelled by user.")
+                        pos = chunk_start + offset
+                        elapsed = int(time.monotonic() - started)
+                        progress_state["text"] = (
+                            f"OCR page {pos}/{len(indices)} "
+                            f"(OCR'd: {ocr_pages}, text-kept: {kept_pages}) • {elapsed}s"
+                        )
+                        page = src_doc.load_page(idx)
+                        existing = page.get_text("text").strip()
+                        if len(existing) >= 30:
+                            chunk_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
+                            kept_pages += 1
+                        else:
+                            try:
+                                pix = _render_pixmap_capped(page, max_dim)
+                                kwargs = {"language": lang}
+                                if tessdata:
+                                    kwargs["tessdata"] = tessdata
+                                ocr_bytes = pix.pdfocr_tobytes(**kwargs)
+                                del pix
+                                with fitz.open("pdf", ocr_bytes) as one_page_doc:
+                                    chunk_doc.insert_pdf(one_page_doc)
+                                ocr_pages += 1
+                            except Exception as page_exc:
+                                logger.warning("OCR failed on page %s (%s); keeping original page", idx + 1, page_exc)
+                                chunk_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
+
+                part_path = parts_dir / f"part_{chunk_num:04d}.pdf"
+                chunk_doc.save(str(part_path), deflate=True)
+                part_paths.append(part_path)
+            finally:
+                chunk_doc.close()
+
             try:
                 fitz.TOOLS.store_shrink(100)
             except Exception:
                 pass
             gc.collect()
 
-        out_doc.save(str(out_pdf_path), garbage=3, deflate=True)
+        progress_state["text"] = f"Merging {len(part_paths)} chunk(s) into final PDF..."
+        if len(part_paths) == 1:
+            part_paths[0].replace(out_pdf_path)
+        else:
+            merged = fitz.open()
+            try:
+                for p in part_paths:
+                    with fitz.open(str(p)) as p_doc:
+                        merged.insert_pdf(p_doc)
+                    p.unlink(missing_ok=True)
+                merged.save(str(out_pdf_path), garbage=2, deflate=True)
+            finally:
+                merged.close()
     finally:
-        out_doc.close()
+        shutil.rmtree(parts_dir, ignore_errors=True)
 
     return total_pages, len(indices), ocr_pages
 
@@ -212,29 +252,34 @@ def _ocr_pdf_to_text_sync(
         total_pages = len(probe)
     indices = parse_page_range(page_spec, total_pages)
     chunks_out: list[str] = []
-    dpi = min(OCR_DPI, 170) if len(indices) > 30 else OCR_DPI
+    max_dim = min(OCR_MAX_DIM, 1550) if len(indices) > 25 else OCR_MAX_DIM
+    started = time.monotonic()
 
-    for chunk_start in range(0, len(indices), 15):
-        chunk = indices[chunk_start : chunk_start + 15]
+    for chunk_start in range(0, len(indices), 10):
+        chunk = indices[chunk_start : chunk_start + 10]
         with fitz.open(str(pdf_path)) as src_doc:
             for offset, idx in enumerate(chunk, start=1):
                 if cancel_event.is_set():
                     raise RuntimeError("Cancelled by user.")
                 pos = chunk_start + offset
+                elapsed = int(time.monotonic() - started)
+                progress_state["text"] = f"Extracting text {pos}/{len(indices)} • {elapsed}s"
                 page = src_doc.load_page(idx)
                 txt = page.get_text("text").strip()
                 if len(txt) < 30:
-                    pix = page.get_pixmap(dpi=dpi, alpha=False)
-                    kwargs = {"language": lang}
-                    if tessdata:
-                        kwargs["tessdata"] = tessdata
-                    ocr_bytes = pix.pdfocr_tobytes(**kwargs)
-                    del pix
-                    with fitz.open("pdf", ocr_bytes) as one_page_doc:
-                        txt = one_page_doc[0].get_text("text").strip()
+                    try:
+                        pix = _render_pixmap_capped(page, max_dim)
+                        kwargs = {"language": lang}
+                        if tessdata:
+                            kwargs["tessdata"] = tessdata
+                        ocr_bytes = pix.pdfocr_tobytes(**kwargs)
+                        del pix
+                        with fitz.open("pdf", ocr_bytes) as one_page_doc:
+                            txt = one_page_doc[0].get_text("text").strip()
+                    except Exception as page_exc:
+                        logger.warning("Text OCR failed on page %s: %s", idx + 1, page_exc)
+                        txt = ""
                 chunks_out.append(f"--- Page {idx + 1} ---\n{txt}")
-                if pos % 3 == 0 or pos == len(indices):
-                    progress_state["text"] = f"Extracting text {pos}/{len(indices)}..."
         try:
             fitz.TOOLS.store_shrink(100)
         except Exception:
@@ -246,7 +291,8 @@ def _ocr_pdf_to_text_sync(
 
 async def _run_ocr_job(
     client: Client,
-    reply_msg: Message,
+    reply_fn,
+    chat_id: int,
     src_msg: Message,
     kind: str,
     orig_name: str,
@@ -256,21 +302,21 @@ async def _run_ocr_job(
 ) -> None:
     ok, reason = _is_ocr_available()
     if not ok:
-        await reply_msg.reply_text(f"❌ OCR unavailable: {reason}")
+        await reply_fn(f"❌ OCR unavailable: {reason}")
         return
 
     try:
-        target_chat, thread_id = await get_destination(reply_msg, actor_id, client=client)
+        target_chat, thread_id = await get_destination(src_msg, actor_id, client=client)
     except LookupError as exc:
-        await reply_msg.reply_text(f"🎯 {exc}")
+        await reply_fn(f"🎯 {exc}")
         return
 
-    if target_chat != reply_msg.chat.id and not await ensure_peer(client, target_chat):
-        await reply_msg.reply_text("❌ The bot cannot access the configured destination.")
+    if target_chat != chat_id and not await ensure_peer(client, target_chat):
+        await reply_fn("❌ The bot cannot access the configured destination.")
         return
 
     if _OCR_LOCK.locked():
-        await reply_msg.reply_text("⏳ Another OCR job is already running. Please wait.")
+        await reply_fn("⏳ Another OCR job is already running. Please wait.")
         return
 
     cancel_ev = asyncio.Event()
@@ -278,18 +324,23 @@ async def _run_ocr_job(
     stem = Path(orig_name).stem or "document"
     status_box = StatusBox(
         None,
-        reply_msg.reply_text,
+        reply_fn,
         owner_key=actor_id,
         markup_fn=lambda: InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Cancel", callback_data=f"ocr_cancel:{actor_id}")]]),
     )
-    await status_box.update(f"📥 Downloading <code>{html.escape(orig_name)}</code> for OCR...", force=True)
+    await status_box.update(f"📥 Downloading {orig_name} for OCR...", force=True)
     temp_dir = Path(tempfile.mkdtemp(prefix="waguri-ocr-", dir="/tmp"))
-    progress_state = {"text": "Starting OCR..."}
+    progress_state = {"text": ""}
 
     try:
         async with _OCR_LOCK:
             in_path = temp_dir / orig_name
-            downloaded = await client.download_media(src_msg, file_name=str(in_path))
+
+            async def on_dl(text: str):
+                await status_box.update(text)
+
+            dl_progress = _progress_cb(on_dl, f"📥 Downloading {orig_name}")
+            downloaded = await client.download_media(src_msg, file_name=str(in_path), progress=dl_progress)
             if not downloaded or not Path(downloaded).is_file():
                 raise RuntimeError("Could not download the file from Telegram.")
             src_file = Path(downloaded)
@@ -314,6 +365,7 @@ async def _run_ocr_job(
                     count_label = f"{p_count} page(s)"
 
                 if not extracted:
+                    status_box.markup_fn = None
                     await status_box.update("⚠️ No readable text was detected in this file.", force=True)
                     return
 
@@ -337,12 +389,12 @@ async def _run_ocr_job(
                         message_thread_id=thread_id,
                     )
                 status_box.markup_fn = None
-                await status_box.update(f"✅ OCR text extracted from <b>{html.escape(orig_name)}</b>.", force=True)
+                await status_box.update(f"✅ OCR text extracted from {orig_name}.", force=True)
                 return
 
             # Default: Searchable PDF with selectable text overlay
             out_pdf = temp_dir / f"{stem}_searchable.pdf"
-            await status_box.update("🔍 Running OCR to build searchable PDF...", force=True)
+            await status_box.update("🔍 Inspecting PDF pages for OCR...", force=True)
             if kind == "photo":
                 size_bytes = await asyncio.to_thread(_ocr_image_to_pdf_sync, src_file, out_pdf, OCR_LANG)
                 summary = f"1 page, {size_bytes / (1024*1024):.2f} MB"
@@ -379,7 +431,7 @@ async def _run_ocr_job(
             )
             status_box.markup_fn = None
             await status_box.update(
-                f"✅ Searchable PDF ready: <b>{html.escape(out_pdf.name)}</b> ({summary}).",
+                f"✅ Searchable PDF ready: {out_pdf.name} ({summary}).",
                 force=True,
             )
     except Exception as exc:  # noqa: BLE001
@@ -415,18 +467,18 @@ async def ocr_command(client: Client, message: Message):
         arg0 = args[0].lower()
         if arg0 in {"text", "txt"}:
             spec = args[1] if len(args) > 1 else "all"
-            await _run_ocr_job(client, message, src_msg, kind, orig_name, actor_id, "text", spec)
+            await _run_ocr_job(client, message.reply_text, message.chat.id, src_msg, kind, orig_name, actor_id, "text", spec)
             return
         if arg0 == "pdf":
             spec = args[1] if len(args) > 1 else "all"
-            await _run_ocr_job(client, message, src_msg, kind, orig_name, actor_id, "pdf", spec)
+            await _run_ocr_job(client, message.reply_text, message.chat.id, src_msg, kind, orig_name, actor_id, "pdf", spec)
             return
         try:
             parse_page_range(arg0, 999999)
         except ValueError as exc:
             await message.reply_text(str(exc))
             return
-        await _run_ocr_job(client, message, src_msg, kind, orig_name, actor_id, "pdf", arg0)
+        await _run_ocr_job(client, message.reply_text, message.chat.id, src_msg, kind, orig_name, actor_id, "pdf", arg0)
         return
 
     _prune_pending_ocr()
@@ -467,7 +519,11 @@ async def ocr_picker_callback(client: Client, query: CallbackQuery):
         await query.message.edit_text("❌ Could not locate the original file.")
         return
     await query.message.delete()
-    await _run_ocr_job(client, query.message, src_msg, kind, orig_name, owner_id, choice, "all")
+
+    async def _send_reply(text: str, **kwargs):
+        return await client.send_message(chat_id, text, reply_to_message_id=src_msg.id, **kwargs)
+
+    await _run_ocr_job(client, _send_reply, chat_id, src_msg, kind, orig_name, owner_id, choice, "all")
 
 
 @Client.on_callback_query(authorized_filter() & filters.regex(r"^ocr_cancel:"))
