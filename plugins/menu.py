@@ -149,7 +149,8 @@ async def menu_callback(client: Client, query: CallbackQuery):
             "• `/pindl URL` downloads Pinterest videos & pictures (no /settarget needed in DM).\n"
             "• `/epub2pdf` converts a replied .epub file to PDF.\n"
             "• `/pdf2img [1-5|images|zip]` converts PDF pages or extracts embedded images.\n"
-            "• `/redditdl URL` downloads Reddit videos, photos, GIFs & galleries.\n\n"
+            "• `/redditdl URL` downloads Reddit videos, photos, GIFs & galleries.\n"
+            "• `/ocr` converts any image or scanned PDF into a selectable-text PDF or plain text.\n\n"
             "Open `/help` for the complete command list.",
         ),
     }

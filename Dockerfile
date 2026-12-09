@@ -27,7 +27,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc build-essential ffmpeg ca-certificates libstdc++6 libgcc-s1 libatomic1 \
-    libcairo2 libpango-1.0-0 libjpeg62-turbo libgif7 librsvg2-2 \
+    libcairo2 libpango-1.0-0 libjpeg62-turbo libgif7 librsvg2-2 tesseract-ocr tesseract-ocr-eng \
     && update-ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 10001 waguri
