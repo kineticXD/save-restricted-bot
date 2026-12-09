@@ -7,6 +7,7 @@ Commands (authorized users / owner):
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import gc
 import hashlib
 import html
@@ -44,6 +45,7 @@ _PENDING_TTL_SECONDS = 900.0
 OCR_LANG = os.environ.get("OCR_LANG", "eng").strip() or "eng"
 OCR_MAX_DIM = max(1100, min(2400, int(os.environ.get("OCR_MAX_DIM", "1600") or 1600)))
 OCR_PAGE_TIMEOUT = max(15, min(180, int(os.environ.get("OCR_PAGE_TIMEOUT", "45") or 45)))
+OCR_WORKERS = max(1, min(4, int(os.environ.get("OCR_WORKERS", str(min(3, max(2, os.cpu_count() or 2)))) or 2)))
 
 
 def _prune_pending_ocr() -> None:
@@ -79,7 +81,7 @@ def _is_ocr_available() -> tuple[bool, str]:
     tessdata = find_tessdata_dir()
     if not tess_bin and not tessdata:
         return False, "tesseract-ocr is not installed in this container. Rebuild with the updated Dockerfile."
-    mode = "CLI" if tess_bin else "PyMuPDF"
+    mode = f"CLI x{OCR_WORKERS}" if tess_bin else "PyMuPDF"
     return True, f"Ready ({mode}, lang={OCR_LANG}, tessdata={tessdata or 'system'})"
 
 
@@ -110,6 +112,14 @@ def _render_pixmap_capped(page, max_dim: int):
     if longest * zoom > max_dim:
         zoom = float(max_dim) / longest
     return page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+
+
+def _save_pix_fast_jpg(pix, path: Path) -> None:
+    """Save pixmap as JPEG (fast to encode & keeps searchable PDF compact)."""
+    try:
+        pix.save(str(path), jpg_quality=82)
+    except TypeError:
+        pix.save(str(path))
 
 
 def _run_tesseract_cli(
@@ -177,9 +187,9 @@ def _ocr_image_to_pdf_sync(img_path: Path, out_pdf_path: Path, lang: str) -> int
         page = img_doc[0]
         pix = _render_pixmap_capped(page, OCR_MAX_DIM)
         if shutil.which("tesseract"):
-            tmp_img = out_pdf_path.parent / "_ocr_single.png"
+            tmp_img = out_pdf_path.parent / "_ocr_single.jpg"
             tmp_base = out_pdf_path.parent / "_ocr_single_out"
-            pix.save(str(tmp_img))
+            _save_pix_fast_jpg(pix, tmp_img)
             del pix
             try:
                 gen_pdf = Path(_run_tesseract_cli(tmp_img, tmp_base, lang, "pdf"))
@@ -208,8 +218,8 @@ def _ocr_image_to_text_sync(img_path: Path, lang: str) -> str:
         page = img_doc[0]
         pix = _render_pixmap_capped(page, OCR_MAX_DIM)
         if shutil.which("tesseract"):
-            tmp_img = img_path.parent / "_ocr_single_txt.png"
-            pix.save(str(tmp_img))
+            tmp_img = img_path.parent / "_ocr_single_txt.jpg"
+            _save_pix_fast_jpg(pix, tmp_img)
             del pix
             try:
                 return _run_tesseract_cli(tmp_img, tmp_img, lang, "text")
@@ -233,7 +243,7 @@ def _ocr_pdf_to_searchable_sync(
     cancel_event: asyncio.Event,
     progress_state: dict,
 ) -> tuple[int, int, int]:
-    """Make a PDF fully searchable/selectable, running OCR on pages lacking text.
+    """Make a PDF fully searchable/selectable, running parallel OCR on pages lacking text.
     Uses isolated tesseract CLI subprocesses + 10-page disk chunks to prevent hangs and OOM."""
     if fitz is None:
         raise RuntimeError("PyMuPDF is not installed.")
@@ -247,66 +257,108 @@ def _ocr_pdf_to_searchable_sync(
 
     ocr_pages = 0
     kept_pages = 0
+    done_total = 0
     chunk_size = 10
-    max_dim = min(OCR_MAX_DIM, 1500) if len(indices) > 25 else OCR_MAX_DIM
+    max_dim = min(OCR_MAX_DIM, 1350) if len(indices) > 25 else OCR_MAX_DIM
     part_paths: list[Path] = []
     parts_dir = out_pdf_path.parent / "_ocr_parts"
     parts_dir.mkdir(parents=True, exist_ok=True)
-    tmp_page_img = parts_dir / "_page.png"
-    tmp_page_out = parts_dir / "_page_ocr"
 
     try:
         for chunk_num, chunk_start in enumerate(range(0, len(indices), chunk_size)):
             chunk = indices[chunk_start : chunk_start + chunk_size]
+            if cancel_event.is_set():
+                raise RuntimeError("Cancelled by user.")
+
+            # Step 1: Identify text-kept pages vs pages needing OCR, and render JPEGs
+            to_ocr: list[tuple[int, Path, Path]] = []
+            text_kept_set: set[int] = set()
+            with fitz.open(str(pdf_path)) as src_doc:
+                for idx in chunk:
+                    if cancel_event.is_set():
+                        raise RuntimeError("Cancelled by user.")
+                    page = src_doc.load_page(idx)
+                    existing = page.get_text("text").strip()
+                    if len(existing) >= 30:
+                        text_kept_set.add(idx)
+                        kept_pages += 1
+                        done_total += 1
+                        progress_state["status"] = (
+                            f"OCR {done_total}/{len(indices)} "
+                            f"(OCR'd: {ocr_pages}, text-kept: {kept_pages})"
+                        )
+                    elif use_cli:
+                        img_p = parts_dir / f"_page_{idx}.jpg"
+                        out_b = parts_dir / f"_page_ocr_{idx}"
+                        pix = _render_pixmap_capped(page, max_dim)
+                        _save_pix_fast_jpg(pix, img_p)
+                        del pix
+                        to_ocr.append((idx, img_p, out_b))
+
+            # Step 2: Run Tesseract CLI in parallel for this chunk's image pages
+            ocr_pdf_map: dict[int, Path] = {}
+            if use_cli and to_ocr:
+                progress_state["status"] = (
+                    f"OCR {done_total}/{len(indices)} "
+                    f"(OCR'd: {ocr_pages}, text-kept: {kept_pages})"
+                )
+
+                def _worker(item: tuple[int, Path, Path]) -> tuple[int, Path | None]:
+                    p_idx, img_p, out_b = item
+                    try:
+                        gen = Path(_run_tesseract_cli(img_p, out_b, lang, "pdf", cancel_event=cancel_event))
+                        return p_idx, gen
+                    except Exception as exc:
+                        if "Cancelled by user" in str(exc):
+                            raise
+                        logger.warning("OCR skipped on page %s (%s); keeping original page", p_idx + 1, exc)
+                        return p_idx, None
+                    finally:
+                        img_p.unlink(missing_ok=True)
+
+                with ThreadPoolExecutor(max_workers=OCR_WORKERS) as pool:
+                    futures = [pool.submit(_worker, item) for item in to_ocr]
+                    for fut in as_completed(futures):
+                        p_idx, gen_path = fut.result()
+                        if gen_path is not None:
+                            ocr_pdf_map[p_idx] = gen_path
+                            ocr_pages += 1
+                        done_total += 1
+                        progress_state["status"] = (
+                            f"OCR {done_total}/{len(indices)} "
+                            f"(OCR'd: {ocr_pages}, text-kept: {kept_pages})"
+                        )
+
+            # Step 3: Assemble this 10-page chunk in exact page order
             chunk_doc = fitz.open()
             try:
                 with fitz.open(str(pdf_path)) as src_doc:
-                    for offset, idx in enumerate(chunk, start=1):
+                    for idx in chunk:
                         if cancel_event.is_set():
                             raise RuntimeError("Cancelled by user.")
-                        pos = chunk_start + offset
-                        progress_state["status"] = (
-                            f"OCR page {pos}/{len(indices)} "
-                            f"(OCR'd: {ocr_pages}, text-kept: {kept_pages})"
-                        )
-                        page = src_doc.load_page(idx)
-                        existing = page.get_text("text").strip()
-                        if len(existing) >= 30:
+                        if idx in text_kept_set:
                             chunk_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
-                            kept_pages += 1
-                        else:
-                            try:
-                                pix = _render_pixmap_capped(page, max_dim)
-                                if use_cli:
-                                    pix.save(str(tmp_page_img))
-                                    del pix
-                                    gen_pdf = Path(
-                                        _run_tesseract_cli(
-                                            tmp_page_img,
-                                            tmp_page_out,
-                                            lang,
-                                            "pdf",
-                                            cancel_event=cancel_event,
-                                        )
-                                    )
-                                    with fitz.open(str(gen_pdf)) as one_page_doc:
-                                        chunk_doc.insert_pdf(one_page_doc)
-                                    gen_pdf.unlink(missing_ok=True)
-                                    tmp_page_img.unlink(missing_ok=True)
-                                else:
-                                    kwargs = {"language": lang}
-                                    if tessdata:
-                                        kwargs["tessdata"] = tessdata
-                                    ocr_bytes = pix.pdfocr_tobytes(**kwargs)
-                                    del pix
-                                    with fitz.open("pdf", ocr_bytes) as one_page_doc:
-                                        chunk_doc.insert_pdf(one_page_doc)
-                                ocr_pages += 1
-                            except Exception as page_exc:
-                                if "Cancelled by user" in str(page_exc):
-                                    raise
-                                logger.warning("OCR skipped on page %s (%s); keeping original page", idx + 1, page_exc)
+                        elif use_cli:
+                            gen_p = ocr_pdf_map.get(idx)
+                            if gen_p and gen_p.is_file():
+                                with fitz.open(str(gen_p)) as one_page_doc:
+                                    chunk_doc.insert_pdf(one_page_doc)
+                                gen_p.unlink(missing_ok=True)
+                            else:
                                 chunk_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
+                        else:
+                            # Fallback if tesseract binary missing
+                            page = src_doc.load_page(idx)
+                            pix = _render_pixmap_capped(page, max_dim)
+                            kwargs = {"language": lang}
+                            if tessdata:
+                                kwargs["tessdata"] = tessdata
+                            ocr_bytes = pix.pdfocr_tobytes(**kwargs)
+                            del pix
+                            with fitz.open("pdf", ocr_bytes) as one_page_doc:
+                                chunk_doc.insert_pdf(one_page_doc)
+                            ocr_pages += 1
+                            done_total += 1
 
                 part_path = parts_dir / f"part_{chunk_num:04d}.pdf"
                 chunk_doc.save(str(part_path), deflate=True)
@@ -354,10 +406,10 @@ def _ocr_pdf_to_text_sync(
         total_pages = len(probe)
     indices = parse_page_range(page_spec, total_pages)
     chunks_out: list[str] = []
-    max_dim = min(OCR_MAX_DIM, 1500) if len(indices) > 25 else OCR_MAX_DIM
+    max_dim = min(OCR_MAX_DIM, 1350) if len(indices) > 25 else OCR_MAX_DIM
     tmp_dir = pdf_path.parent / "_ocr_txt_tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    tmp_page_img = tmp_dir / "_page.png"
+    tmp_page_img = tmp_dir / "_page.jpg"
 
     try:
         for chunk_start in range(0, len(indices), 10):
@@ -374,7 +426,7 @@ def _ocr_pdf_to_text_sync(
                         try:
                             pix = _render_pixmap_capped(page, max_dim)
                             if use_cli:
-                                pix.save(str(tmp_page_img))
+                                _save_pix_fast_jpg(pix, tmp_page_img)
                                 del pix
                                 txt = _run_tesseract_cli(
                                     tmp_page_img,
