@@ -13,6 +13,7 @@ import html
 import logging
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -41,7 +42,8 @@ _OCR_CANCEL_EVENTS: dict[int, asyncio.Event] = {}
 _PENDING_OCR_JOBS: dict[str, tuple[int, int, int, str, float]] = {}
 _PENDING_TTL_SECONDS = 900.0
 OCR_LANG = os.environ.get("OCR_LANG", "eng").strip() or "eng"
-OCR_MAX_DIM = max(1100, min(2400, int(os.environ.get("OCR_MAX_DIM", "1800") or 1800)))
+OCR_MAX_DIM = max(1100, min(2400, int(os.environ.get("OCR_MAX_DIM", "1600") or 1600)))
+OCR_PAGE_TIMEOUT = max(15, min(180, int(os.environ.get("OCR_PAGE_TIMEOUT", "45") or 45)))
 
 
 def _prune_pending_ocr() -> None:
@@ -77,7 +79,8 @@ def _is_ocr_available() -> tuple[bool, str]:
     tessdata = find_tessdata_dir()
     if not tess_bin and not tessdata:
         return False, "tesseract-ocr is not installed in this container. Rebuild with the updated Dockerfile."
-    return True, f"Ready (lang={OCR_LANG}, tessdata={tessdata or 'system'})"
+    mode = "CLI" if tess_bin else "PyMuPDF"
+    return True, f"Ready ({mode}, lang={OCR_LANG}, tessdata={tessdata or 'system'})"
 
 
 def _find_ocr_source(message: Message) -> tuple[Message | None, str, str]:
@@ -109,32 +112,110 @@ def _render_pixmap_capped(page, max_dim: int):
     return page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
 
 
+def _run_tesseract_cli(
+    img_path: Path,
+    out_base: Path,
+    lang: str,
+    mode: str,
+    cancel_event: asyncio.Event | None = None,
+    timeout: int = OCR_PAGE_TIMEOUT,
+) -> str:
+    """Run tesseract CLI in an isolated OS process with hard timeout and cancel polling.
+    When mode == 'pdf', writes <out_base>.pdf. When mode == 'text', returns extracted text.
+    """
+    tess_bin = shutil.which("tesseract")
+    if not tess_bin:
+        raise FileNotFoundError("tesseract binary not found")
+
+    cmd = [tess_bin, str(img_path)]
+    if mode == "pdf":
+        cmd.append(str(out_base))
+    else:
+        cmd.append("stdout")
+    cmd.extend(["-l", lang, "--oem", "1", "--psm", "3"])
+    tessdata = find_tessdata_dir()
+    if tessdata:
+        cmd.extend(["--tessdata-dir", tessdata])
+    if mode == "pdf":
+        cmd.append("pdf")
+
+    env = os.environ.copy()
+    env["OMP_THREAD_LIMIT"] = "1"
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    deadline = time.monotonic() + timeout
+    while proc.poll() is None:
+        if cancel_event is not None and cancel_event.is_set():
+            proc.kill()
+            proc.wait()
+            raise RuntimeError("Cancelled by user.")
+        if time.monotonic() > deadline:
+            proc.kill()
+            proc.wait()
+            raise TimeoutError(f"Tesseract timed out after {timeout}s")
+        time.sleep(0.25)
+
+    stdout_bytes, stderr_bytes = proc.communicate()
+    if proc.returncode != 0:
+        err = stderr_bytes.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"tesseract exited {proc.returncode}: {err[:300]}")
+    if mode == "text":
+        return stdout_bytes.decode("utf-8", errors="replace").strip()
+    return str(out_base) + ".pdf"
+
+
 def _ocr_image_to_pdf_sync(img_path: Path, out_pdf_path: Path, lang: str) -> int:
     """Convert a single image into a 1-page searchable PDF with selectable text."""
     if fitz is None:
         raise RuntimeError("PyMuPDF is not installed.")
-    tessdata = find_tessdata_dir()
     with fitz.open(str(img_path)) as img_doc:
         page = img_doc[0]
         pix = _render_pixmap_capped(page, OCR_MAX_DIM)
-        kwargs = {"language": lang}
-        if tessdata:
-            kwargs["tessdata"] = tessdata
-        pdf_bytes = pix.pdfocr_tobytes(**kwargs)
-        del pix
-    with fitz.open("pdf", pdf_bytes) as out_doc:
-        out_doc.save(str(out_pdf_path), garbage=3, deflate=True)
+        if shutil.which("tesseract"):
+            tmp_img = out_pdf_path.parent / "_ocr_single.png"
+            tmp_base = out_pdf_path.parent / "_ocr_single_out"
+            pix.save(str(tmp_img))
+            del pix
+            try:
+                gen_pdf = Path(_run_tesseract_cli(tmp_img, tmp_base, lang, "pdf"))
+                with fitz.open(str(gen_pdf)) as out_doc:
+                    out_doc.save(str(out_pdf_path), garbage=3, deflate=True)
+                gen_pdf.unlink(missing_ok=True)
+            finally:
+                tmp_img.unlink(missing_ok=True)
+        else:
+            tessdata = find_tessdata_dir()
+            kwargs = {"language": lang}
+            if tessdata:
+                kwargs["tessdata"] = tessdata
+            pdf_bytes = pix.pdfocr_tobytes(**kwargs)
+            del pix
+            with fitz.open("pdf", pdf_bytes) as out_doc:
+                out_doc.save(str(out_pdf_path), garbage=3, deflate=True)
     return out_pdf_path.stat().st_size
 
 
 def _ocr_image_to_text_sync(img_path: Path, lang: str) -> str:
-    """Extract plain selectable text from an image via PyMuPDF OCR."""
+    """Extract plain selectable text from an image via Tesseract."""
     if fitz is None:
         raise RuntimeError("PyMuPDF is not installed.")
-    tessdata = find_tessdata_dir()
     with fitz.open(str(img_path)) as img_doc:
         page = img_doc[0]
         pix = _render_pixmap_capped(page, OCR_MAX_DIM)
+        if shutil.which("tesseract"):
+            tmp_img = img_path.parent / "_ocr_single_txt.png"
+            pix.save(str(tmp_img))
+            del pix
+            try:
+                return _run_tesseract_cli(tmp_img, tmp_img, lang, "text")
+            finally:
+                tmp_img.unlink(missing_ok=True)
+        tessdata = find_tessdata_dir()
         kwargs = {"language": lang}
         if tessdata:
             kwargs["tessdata"] = tessdata
@@ -150,13 +231,14 @@ def _ocr_pdf_to_searchable_sync(
     page_spec: str,
     lang: str,
     cancel_event: asyncio.Event,
-    progress_state: dict[str, str],
+    progress_state: dict,
 ) -> tuple[int, int, int]:
     """Make a PDF fully searchable/selectable, running OCR on pages lacking text.
-    Processes in 10-page chunks saved to disk with store_shrink to prevent OOM."""
+    Uses isolated tesseract CLI subprocesses + 10-page disk chunks to prevent hangs and OOM."""
     if fitz is None:
         raise RuntimeError("PyMuPDF is not installed.")
     tessdata = find_tessdata_dir()
+    use_cli = bool(shutil.which("tesseract"))
     with fitz.open(str(pdf_path)) as probe:
         total_pages = len(probe)
     indices = parse_page_range(page_spec, total_pages)
@@ -166,11 +248,12 @@ def _ocr_pdf_to_searchable_sync(
     ocr_pages = 0
     kept_pages = 0
     chunk_size = 10
-    max_dim = min(OCR_MAX_DIM, 1550) if len(indices) > 25 else OCR_MAX_DIM
-    started = time.monotonic()
+    max_dim = min(OCR_MAX_DIM, 1500) if len(indices) > 25 else OCR_MAX_DIM
     part_paths: list[Path] = []
     parts_dir = out_pdf_path.parent / "_ocr_parts"
     parts_dir.mkdir(parents=True, exist_ok=True)
+    tmp_page_img = parts_dir / "_page.png"
+    tmp_page_out = parts_dir / "_page_ocr"
 
     try:
         for chunk_num, chunk_start in enumerate(range(0, len(indices), chunk_size)):
@@ -182,10 +265,9 @@ def _ocr_pdf_to_searchable_sync(
                         if cancel_event.is_set():
                             raise RuntimeError("Cancelled by user.")
                         pos = chunk_start + offset
-                        elapsed = int(time.monotonic() - started)
-                        progress_state["text"] = (
+                        progress_state["status"] = (
                             f"OCR page {pos}/{len(indices)} "
-                            f"(OCR'd: {ocr_pages}, text-kept: {kept_pages}) • {elapsed}s"
+                            f"(OCR'd: {ocr_pages}, text-kept: {kept_pages})"
                         )
                         page = src_doc.load_page(idx)
                         existing = page.get_text("text").strip()
@@ -195,16 +277,35 @@ def _ocr_pdf_to_searchable_sync(
                         else:
                             try:
                                 pix = _render_pixmap_capped(page, max_dim)
-                                kwargs = {"language": lang}
-                                if tessdata:
-                                    kwargs["tessdata"] = tessdata
-                                ocr_bytes = pix.pdfocr_tobytes(**kwargs)
-                                del pix
-                                with fitz.open("pdf", ocr_bytes) as one_page_doc:
-                                    chunk_doc.insert_pdf(one_page_doc)
+                                if use_cli:
+                                    pix.save(str(tmp_page_img))
+                                    del pix
+                                    gen_pdf = Path(
+                                        _run_tesseract_cli(
+                                            tmp_page_img,
+                                            tmp_page_out,
+                                            lang,
+                                            "pdf",
+                                            cancel_event=cancel_event,
+                                        )
+                                    )
+                                    with fitz.open(str(gen_pdf)) as one_page_doc:
+                                        chunk_doc.insert_pdf(one_page_doc)
+                                    gen_pdf.unlink(missing_ok=True)
+                                    tmp_page_img.unlink(missing_ok=True)
+                                else:
+                                    kwargs = {"language": lang}
+                                    if tessdata:
+                                        kwargs["tessdata"] = tessdata
+                                    ocr_bytes = pix.pdfocr_tobytes(**kwargs)
+                                    del pix
+                                    with fitz.open("pdf", ocr_bytes) as one_page_doc:
+                                        chunk_doc.insert_pdf(one_page_doc)
                                 ocr_pages += 1
                             except Exception as page_exc:
-                                logger.warning("OCR failed on page %s (%s); keeping original page", idx + 1, page_exc)
+                                if "Cancelled by user" in str(page_exc):
+                                    raise
+                                logger.warning("OCR skipped on page %s (%s); keeping original page", idx + 1, page_exc)
                                 chunk_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
 
                 part_path = parts_dir / f"part_{chunk_num:04d}.pdf"
@@ -219,7 +320,7 @@ def _ocr_pdf_to_searchable_sync(
                 pass
             gc.collect()
 
-        progress_state["text"] = f"Merging {len(part_paths)} chunk(s) into final PDF..."
+        progress_state["status"] = f"Merging {len(part_paths)} chunk(s) into final PDF..."
         if len(part_paths) == 1:
             part_paths[0].replace(out_pdf_path)
         else:
@@ -243,48 +344,67 @@ def _ocr_pdf_to_text_sync(
     page_spec: str,
     lang: str,
     cancel_event: asyncio.Event,
-    progress_state: dict[str, str],
+    progress_state: dict,
 ) -> tuple[int, str]:
     if fitz is None:
         raise RuntimeError("PyMuPDF is not installed.")
     tessdata = find_tessdata_dir()
+    use_cli = bool(shutil.which("tesseract"))
     with fitz.open(str(pdf_path)) as probe:
         total_pages = len(probe)
     indices = parse_page_range(page_spec, total_pages)
     chunks_out: list[str] = []
-    max_dim = min(OCR_MAX_DIM, 1550) if len(indices) > 25 else OCR_MAX_DIM
-    started = time.monotonic()
+    max_dim = min(OCR_MAX_DIM, 1500) if len(indices) > 25 else OCR_MAX_DIM
+    tmp_dir = pdf_path.parent / "_ocr_txt_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_page_img = tmp_dir / "_page.png"
 
-    for chunk_start in range(0, len(indices), 10):
-        chunk = indices[chunk_start : chunk_start + 10]
-        with fitz.open(str(pdf_path)) as src_doc:
-            for offset, idx in enumerate(chunk, start=1):
-                if cancel_event.is_set():
-                    raise RuntimeError("Cancelled by user.")
-                pos = chunk_start + offset
-                elapsed = int(time.monotonic() - started)
-                progress_state["text"] = f"Extracting text {pos}/{len(indices)} • {elapsed}s"
-                page = src_doc.load_page(idx)
-                txt = page.get_text("text").strip()
-                if len(txt) < 30:
-                    try:
-                        pix = _render_pixmap_capped(page, max_dim)
-                        kwargs = {"language": lang}
-                        if tessdata:
-                            kwargs["tessdata"] = tessdata
-                        ocr_bytes = pix.pdfocr_tobytes(**kwargs)
-                        del pix
-                        with fitz.open("pdf", ocr_bytes) as one_page_doc:
-                            txt = one_page_doc[0].get_text("text").strip()
-                    except Exception as page_exc:
-                        logger.warning("Text OCR failed on page %s: %s", idx + 1, page_exc)
-                        txt = ""
-                chunks_out.append(f"--- Page {idx + 1} ---\n{txt}")
-        try:
-            fitz.TOOLS.store_shrink(100)
-        except Exception:
-            pass
-        gc.collect()
+    try:
+        for chunk_start in range(0, len(indices), 10):
+            chunk = indices[chunk_start : chunk_start + 10]
+            with fitz.open(str(pdf_path)) as src_doc:
+                for offset, idx in enumerate(chunk, start=1):
+                    if cancel_event.is_set():
+                        raise RuntimeError("Cancelled by user.")
+                    pos = chunk_start + offset
+                    progress_state["status"] = f"Extracting text {pos}/{len(indices)}"
+                    page = src_doc.load_page(idx)
+                    txt = page.get_text("text").strip()
+                    if len(txt) < 30:
+                        try:
+                            pix = _render_pixmap_capped(page, max_dim)
+                            if use_cli:
+                                pix.save(str(tmp_page_img))
+                                del pix
+                                txt = _run_tesseract_cli(
+                                    tmp_page_img,
+                                    tmp_page_img,
+                                    lang,
+                                    "text",
+                                    cancel_event=cancel_event,
+                                )
+                                tmp_page_img.unlink(missing_ok=True)
+                            else:
+                                kwargs = {"language": lang}
+                                if tessdata:
+                                    kwargs["tessdata"] = tessdata
+                                ocr_bytes = pix.pdfocr_tobytes(**kwargs)
+                                del pix
+                                with fitz.open("pdf", ocr_bytes) as one_page_doc:
+                                    txt = one_page_doc[0].get_text("text").strip()
+                        except Exception as page_exc:
+                            if "Cancelled by user" in str(page_exc):
+                                raise
+                            logger.warning("Text OCR failed on page %s: %s", idx + 1, page_exc)
+                            txt = ""
+                    chunks_out.append(f"--- Page {idx + 1} ---\n{txt}")
+            try:
+                fitz.TOOLS.store_shrink(100)
+            except Exception:
+                pass
+            gc.collect()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     return len(indices), "\n\n".join(chunks_out).strip()
 
@@ -330,7 +450,7 @@ async def _run_ocr_job(
     )
     await status_box.update(f"📥 Downloading {orig_name} for OCR...", force=True)
     temp_dir = Path(tempfile.mkdtemp(prefix="waguri-ocr-", dir="/tmp"))
-    progress_state = {"text": ""}
+    progress_state = {"status": "", "started": time.monotonic()}
 
     try:
         async with _OCR_LOCK:
@@ -351,16 +471,20 @@ async def _run_ocr_job(
                     extracted = await asyncio.to_thread(_ocr_image_to_text_sync, src_file, OCR_LANG)
                     count_label = "image"
                 else:
+                    progress_state["started"] = time.monotonic()
                     task = asyncio.create_task(
                         asyncio.to_thread(_ocr_pdf_to_text_sync, src_file, page_spec, OCR_LANG, cancel_ev, progress_state)
                     )
                     last_s = ""
                     while not task.done():
-                        await asyncio.sleep(2.5)
-                        cur = progress_state.get("text", "")
-                        if cur and cur != last_s:
-                            last_s = cur
-                            await status_box.update(f"🔍 {cur}")
+                        await asyncio.sleep(3.0)
+                        st = progress_state.get("status", "")
+                        if st:
+                            elapsed = int(time.monotonic() - progress_state["started"])
+                            line = f"🔍 {st} • {elapsed}s"
+                            if line != last_s:
+                                last_s = line
+                                await status_box.update(line)
                     p_count, extracted = await task
                     count_label = f"{p_count} page(s)"
 
@@ -399,6 +523,7 @@ async def _run_ocr_job(
                 size_bytes = await asyncio.to_thread(_ocr_image_to_pdf_sync, src_file, out_pdf, OCR_LANG)
                 summary = f"1 page, {size_bytes / (1024*1024):.2f} MB"
             else:
+                progress_state["started"] = time.monotonic()
                 task = asyncio.create_task(
                     asyncio.to_thread(
                         _ocr_pdf_to_searchable_sync, src_file, out_pdf, page_spec, OCR_LANG, cancel_ev, progress_state
@@ -406,11 +531,14 @@ async def _run_ocr_job(
                 )
                 last_s = ""
                 while not task.done():
-                    await asyncio.sleep(2.5)
-                    cur = progress_state.get("text", "")
-                    if cur and cur != last_s:
-                        last_s = cur
-                        await status_box.update(f"🔍 {cur}")
+                    await asyncio.sleep(3.0)
+                    st = progress_state.get("status", "")
+                    if st:
+                        elapsed = int(time.monotonic() - progress_state["started"])
+                        line = f"🔍 {st} • {elapsed}s"
+                        if line != last_s:
+                            last_s = line
+                            await status_box.update(line)
                 _total, done_pages, ocr_done = await task
                 size_bytes = out_pdf.stat().st_size
                 summary = f"{done_pages} pages ({ocr_done} OCR'd), {size_bytes / (1024*1024):.2f} MB"
