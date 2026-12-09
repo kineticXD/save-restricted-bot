@@ -344,6 +344,13 @@ def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | N
             index, len(attempts), player_client, bool(cookies), _provider_is_reachable(),
         )
 
+        attempt_started_dl = threading.Event()
+
+        def _hook(data: dict) -> None:
+            if data.get("status") in ("downloading", "finished"):
+                attempt_started_dl.set()
+            _update_progress(progress_state, data, player_client, index, len(attempts), cancel_event)
+
         options = {
             "format": _format_selector(quality),
             "outtmpl": str(attempt_dir / "%(title).100s [%(id)s].%(ext)s"),
@@ -361,18 +368,16 @@ def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | N
                 "youtubepot-bgutilhttp": {"base_url": [POT_PROVIDER_URL]},
             },
             "merge_output_format": "mp4" if quality != "audio" else None,
-            "socket_timeout": DOWNLOAD_TIMEOUT,
-            "retries": 2,
-            "fragment_retries": 3,
-            "extractor_retries": 2,
+            "socket_timeout": min(DOWNLOAD_TIMEOUT, 12),
+            "retries": 1,
+            "fragment_retries": 2,
+            "extractor_retries": 1,
             "file_access_retries": 2,
             "continuedl": False,
             "writethumbnail": True,
             "overwrites": True,
             "concurrent_fragment_downloads": 4,
-            "progress_hooks": [
-                lambda data: _update_progress(progress_state, data, player_client, index, len(attempts), cancel_event)
-            ],
+            "progress_hooks": [_hook],
         }
         if cookies:
             options["cookiefile"] = str(cookies)
@@ -386,8 +391,28 @@ def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | N
             options["max_filesize"] = MAX_YT_FILE_MB * 1024 * 1024
 
         try:
-            with yt_dlp.YoutubeDL(options) as downloader:
-                info = downloader.extract_info(url, download=True)
+            result_box: dict = {}
+
+            def _run_extract() -> None:
+                try:
+                    with yt_dlp.YoutubeDL(options) as downloader:
+                        result_box["info"] = downloader.extract_info(url, download=True)
+                except Exception as exc:  # noqa: BLE001
+                    result_box["error"] = exc
+
+            worker = threading.Thread(target=_run_extract, daemon=True)
+            worker.start()
+            import time as _time
+            extract_deadline = _time.monotonic() + 35.0
+            while worker.is_alive():
+                if cancel_event and cancel_event.is_set():
+                    raise RuntimeError("YouTube download cancelled by user.")
+                if not attempt_started_dl.is_set() and _time.monotonic() > extract_deadline:
+                    raise TimeoutError(f"Client {player_client} timed out during extraction (35s)")
+                worker.join(timeout=0.5)
+            if "error" in result_box:
+                raise result_box["error"]
+            info = result_box.get("info")
             if not isinstance(info, dict):
                 raise RuntimeError("yt-dlp completed without returning video metadata")
             downloaded = _find_downloaded_file(info, attempt_dir)
@@ -401,6 +426,8 @@ def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | N
             )
             return downloaded, info
         except Exception as exc:  # noqa: BLE001 - each client is an intentional fallback attempt
+            if cancel_event and cancel_event.is_set():
+                raise
             raw_error = str(exc).strip() or type(exc).__name__
             category = _classify_failure(raw_error)
             short_error = raw_error.replace("\n", " ")[:700]
@@ -536,6 +563,8 @@ async def _run_ytdl_job(client: Client, message: Message, actor_id: int, url: st
     await status_box.update("🔎 Checking the YouTube link and preparing extraction...", force=True)
     temp_root = Path(tempfile.mkdtemp(prefix="waguri-ytdl-", dir="/tmp"))
     progress_state = {"text": "Starting yt-dlp..."}
+    import time as _time
+    yt_started = _time.monotonic()
     try:
         cookie_path = _cookie_file_from_environment()
         async with _DOWNLOAD_LOCK:
@@ -546,9 +575,12 @@ async def _run_ytdl_job(client: Client, message: Message, actor_id: int, url: st
             while not download_task.done():
                 await asyncio.sleep(3)
                 latest = progress_state.get("text", "")
-                if latest and latest != last_status:
-                    last_status = latest
-                    await status_box.update(f"⏬ {latest}")
+                if latest:
+                    elapsed = int(_time.monotonic() - yt_started)
+                    line = f"⏬ {latest} • {elapsed}s"
+                    if line != last_status:
+                        last_status = line
+                        await status_box.update(line)
             downloaded, info = await download_task
 
         file_size = downloaded.stat().st_size
