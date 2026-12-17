@@ -21,7 +21,12 @@ from importlib.metadata import PackageNotFoundError, version as package_version
 import os
 import re
 import shutil
+import json
+import signal
 import socket
+import subprocess
+import sys
+import time
 import tempfile
 import threading
 from pathlib import Path
@@ -314,110 +319,164 @@ def _build_attempts(cookie_path: Path | None) -> list[tuple[str, Path | None, st
     return attempts
 
 
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        else:
+            proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=3)
+    except Exception:
+        pass
+
+
+def _build_ytdlp_cli_cmd(
+    url: str,
+    quality: str,
+    attempt_dir: Path,
+    player_client: str,
+    cookies: Path | None,
+) -> list[str]:
+    cmd = [
+        sys.executable, "-m", "yt_dlp",
+        "--no-playlist",
+        "--newline",
+        "--progress",
+        "--no-colors",
+        "--no-part",
+        "--no-continue",
+        "--write-thumbnail",
+        "--write-info-json",
+        "--force-overwrites",
+        "--socket-timeout", str(min(DOWNLOAD_TIMEOUT, 12)),
+        "--retries", "1",
+        "--fragment-retries", "2",
+        "--extractor-retries", "1",
+        "--file-access-retries", "2",
+        "--concurrent-fragment-downloads", "4",
+        "--js-runtimes", "node",
+        "--remote-components", "ejs:github",
+        "--extractor-args", f"youtube:player_client={player_client}",
+        "--extractor-args", f"youtubepot-bgutilhttp:base_url={POT_PROVIDER_URL}",
+        "-f", _format_selector(quality),
+        "-o", str(attempt_dir / "%(title).100s [%(id)s].%(ext)s"),
+    ]
+    if cookies:
+        cmd.extend(["--cookies", str(cookies)])
+    if quality == "audio":
+        cmd.extend(["-x", "--audio-format", "mp3", "--audio-quality", "192K"])
+    else:
+        cmd.extend(["--merge-output-format", "mp4"])
+    if MAX_YT_FILE_MB:
+        cmd.extend(["--max-filesize", f"{MAX_YT_FILE_MB}M"])
+    cmd.append(url)
+    return cmd
+
+
 def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | None, progress_state: dict, cancel_event: asyncio.Event | None = None) -> tuple[Path, dict]:
     if yt_dlp is None:
         raise YouTubeDownloadFailed("yt-dlp is not installed. Rebuild the Railway Docker image.")
 
     attempts = _build_attempts(cookie_path)
     failures: list[str] = []
+    client_timeout = max(15, int(os.environ.get("YT_CLIENT_TIMEOUT", "30") or 30))
+    provider_up = _provider_is_reachable()
     logger.info(
-        "Starting YouTube extraction: quality=%s cookies=%s provider=%s yt-dlp=%s attempts=%s",
+        "Starting YouTube extraction (subprocess): quality=%s cookies=%s provider=%s yt-dlp=%s attempts=%s",
         quality,
         bool(cookie_path),
-        "reachable" if _provider_is_reachable() else "NOT_REACHABLE",
+        "reachable" if provider_up else "NOT_REACHABLE",
         getattr(getattr(yt_dlp, "version", None), "__version__", "unknown"),
         len(attempts),
     )
-    if not _provider_is_reachable():
-        logger.warning(
-            "bgutil PO-token provider is not reachable at %s; attempts will continue, but mweb/web_safari token requests may fail",
-            POT_PROVIDER_URL,
-        )
 
     for index, (player_client, cookies, label) in enumerate(attempts, start=1):
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("YouTube download cancelled by user.")
+
         attempt_dir = root_dir / f"attempt_{index}_{player_client}"
         attempt_dir.mkdir(parents=True, exist_ok=True)
-        attempt_logger = _AttemptLogger(f"{index}/{len(attempts)} {label}")
         progress_state["text"] = f"Trying YouTube player client {player_client} ({index}/{len(attempts)})..."
-        logger.info(
-            "YouTube attempt %s/%s: client=%s cookies=%s PO-token-provider=%s",
-            index, len(attempts), player_client, bool(cookies), _provider_is_reachable(),
-        )
+        cmd = _build_ytdlp_cli_cmd(url, quality, attempt_dir, player_client, cookies)
+        logger.info("YouTube attempt %s/%s: client=%s cookies=%s", index, len(attempts), player_client, bool(cookies))
 
-        attempt_started_dl = threading.Event()
-
-        def _hook(data: dict) -> None:
-            if data.get("status") in ("downloading", "finished"):
-                attempt_started_dl.set()
-            _update_progress(progress_state, data, player_client, index, len(attempts), cancel_event)
-
-        options = {
-            "format": _format_selector(quality),
-            "outtmpl": str(attempt_dir / "%(title).100s [%(id)s].%(ext)s"),
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": False,
-            "verbose": True,
-            "logger": attempt_logger,
-            "remote_components": ["ejs:github"],
-            # yt-dlp enables Deno by default; explicitly enable Node because
-            # this container installs Node 22 and no Deno runtime.
-            "js_runtimes": {"node": {}},
-            "extractor_args": {
-                "youtube": {"player_client": [player_client]},
-                "youtubepot-bgutilhttp": {"base_url": [POT_PROVIDER_URL]},
-            },
-            "merge_output_format": "mp4" if quality != "audio" else None,
-            "socket_timeout": min(DOWNLOAD_TIMEOUT, 12),
-            "retries": 1,
-            "fragment_retries": 2,
-            "extractor_retries": 1,
-            "file_access_retries": 2,
-            "continuedl": False,
-            "writethumbnail": True,
-            "overwrites": True,
-            "concurrent_fragment_downloads": 4,
-            "progress_hooks": [_hook],
-        }
-        if cookies:
-            options["cookiefile"] = str(cookies)
-        if quality == "audio":
-            options["postprocessors"] = [{
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
-            }]
-        if MAX_YT_FILE_MB:
-            options["max_filesize"] = MAX_YT_FILE_MB * 1024 * 1024
-
+        proc: subprocess.Popen | None = None
+        output_lines: list[str] = []
+        started_dl = threading.Event()
         try:
-            result_box: dict = {}
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                errors="replace",
+                start_new_session=True,
+            )
 
-            def _run_extract() -> None:
-                try:
-                    with yt_dlp.YoutubeDL(options) as downloader:
-                        result_box["info"] = downloader.extract_info(url, download=True)
-                except Exception as exc:  # noqa: BLE001
-                    result_box["error"] = exc
+            def _reader() -> None:
+                assert proc is not None and proc.stdout is not None
+                for raw in proc.stdout:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    output_lines.append(line)
+                    if len(output_lines) > 120:
+                        output_lines.pop(0)
+                    if "[download]" in line and "%" in line:
+                        started_dl.set()
+                        clean = re.sub(r"\s+", " ", line.replace("[download]", "")).strip()[:80]
+                        progress_state["text"] = f"Downloading with {player_client} ({index}/{len(attempts)}) — {clean}"
+                    elif "[Merger]" in line or "[ExtractAudio]" in line:
+                        started_dl.set()
+                        progress_state["text"] = f"Processing with {player_client}..."
 
-            worker = threading.Thread(target=_run_extract, daemon=True)
-            worker.start()
-            import time as _time
-            extract_deadline = _time.monotonic() + 35.0
-            while worker.is_alive():
+            reader = threading.Thread(target=_reader, daemon=True)
+            reader.start()
+
+            extract_deadline = time.monotonic() + client_timeout
+            total_deadline = time.monotonic() + max(180, client_timeout * 5)
+            while proc.poll() is None:
                 if cancel_event and cancel_event.is_set():
+                    _kill_process_tree(proc)
                     raise RuntimeError("YouTube download cancelled by user.")
-                if not attempt_started_dl.is_set() and _time.monotonic() > extract_deadline:
-                    raise TimeoutError(f"Client {player_client} timed out during extraction (35s)")
-                worker.join(timeout=0.5)
-            if "error" in result_box:
-                raise result_box["error"]
-            info = result_box.get("info")
-            if not isinstance(info, dict):
-                raise RuntimeError("yt-dlp completed without returning video metadata")
+                now = time.monotonic()
+                if not started_dl.is_set() and now > extract_deadline:
+                    _kill_process_tree(proc)
+                    raise TimeoutError(f"Client {player_client} timed out during extraction ({client_timeout}s)")
+                if now > total_deadline:
+                    _kill_process_tree(proc)
+                    raise TimeoutError(f"Client {player_client} exceeded total download timeout")
+                time.sleep(0.3)
+
+            reader.join(timeout=2)
+            if proc.returncode != 0:
+                tail = " | ".join(output_lines[-4:]) or f"yt-dlp exited with code {proc.returncode}"
+                raise RuntimeError(tail[:700])
+
+            info: dict = {}
+            info_files = list(attempt_dir.glob("*.info.json"))
+            if info_files:
+                try:
+                    info = json.loads(info_files[0].read_text(encoding="utf-8", errors="replace"))
+                except Exception:
+                    info = {}
             downloaded = _find_downloaded_file(info, attempt_dir)
             if not downloaded:
-                raise RuntimeError("yt-dlp returned metadata, but no completed output file was found")
+                media_candidates = [
+                    f for f in attempt_dir.iterdir()
+                    if f.is_file() and f.suffix.lower() in {".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".opus"}
+                ]
+                if media_candidates:
+                    downloaded = max(media_candidates, key=lambda f: f.stat().st_size)
+            if not downloaded:
+                raise RuntimeError("yt-dlp finished, but no output media file was found")
             if MAX_YT_FILE_MB and downloaded.stat().st_size > MAX_YT_FILE_MB * 1024 * 1024:
                 raise RuntimeError(f"Downloaded file exceeds YT_MAX_FILE_MB={MAX_YT_FILE_MB}")
             logger.info(
@@ -425,19 +484,19 @@ def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | N
                 index, player_client, downloaded.name, downloaded.stat().st_size,
             )
             return downloaded, info
-        except Exception as exc:  # noqa: BLE001 - each client is an intentional fallback attempt
+        except Exception as exc:  # noqa: BLE001
+            if proc is not None and proc.poll() is None:
+                _kill_process_tree(proc)
             if cancel_event and cancel_event.is_set():
                 raise
             raw_error = str(exc).strip() or type(exc).__name__
             category = _classify_failure(raw_error)
             short_error = raw_error.replace("\n", " ")[:700]
-            failure = f"{label}: {category}: {short_error}"
-            failures.append(failure)
+            failures.append(f"{label}: {category}: {short_error}")
             logger.warning(
                 "YouTube attempt %s/%s FAILED: client=%s cookies=%s category=%s error=%s",
                 index, len(attempts), player_client, bool(cookies), category, short_error,
             )
-            # Do not allow a partial file from a failed client to masquerade as success.
             for leftover in attempt_dir.iterdir():
                 if leftover.is_file():
                     try:
