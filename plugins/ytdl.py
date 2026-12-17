@@ -342,6 +342,7 @@ def _build_ytdlp_cli_cmd(
     attempt_dir: Path,
     player_client: str,
     cookies: Path | None,
+    provider_up: bool = True,
 ) -> list[str]:
     cmd = [
         sys.executable, "-m", "yt_dlp",
@@ -351,24 +352,31 @@ def _build_ytdlp_cli_cmd(
         "--no-colors",
         "--no-part",
         "--no-continue",
+        "--force-ipv4",
         "--write-thumbnail",
         "--write-info-json",
         "--force-overwrites",
-        "--socket-timeout", str(min(DOWNLOAD_TIMEOUT, 12)),
+        "--socket-timeout", str(min(DOWNLOAD_TIMEOUT, 15)),
         "--retries", "1",
         "--fragment-retries", "2",
         "--extractor-retries", "1",
         "--file-access-retries", "2",
         "--concurrent-fragments", "4",
-        "--js-runtimes", "node",
-        "--remote-components", "ejs:github",
         "--extractor-args", f"youtube:player_client={player_client}",
-        "--extractor-args", f"youtubepot-bgutilhttp:base_url={POT_PROVIDER_URL}",
         "-f", _format_selector(quality),
         "-o", str(attempt_dir / "%(title).100s [%(id)s].%(ext)s"),
     ]
+    if shutil.which("node"):
+        cmd.extend(["--js-runtimes", "node"])
+    if provider_up and player_client in {"mweb", "web_safari", "web"}:
+        cmd.extend(["--extractor-args", f"youtubepot-bgutilhttp:base_url={POT_PROVIDER_URL}"])
     if cookies:
-        cmd.extend(["--cookies", str(cookies)])
+        cookie_copy = attempt_dir / "cookies_attempt.txt"
+        try:
+            shutil.copy2(cookies, cookie_copy)
+            cmd.extend(["--cookies", str(cookie_copy)])
+        except OSError:
+            cmd.extend(["--cookies", str(cookies)])
     if quality == "audio":
         cmd.extend(["-x", "--audio-format", "mp3", "--audio-quality", "192K"])
     else:
@@ -385,7 +393,7 @@ def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | N
 
     attempts = _build_attempts(cookie_path)
     failures: list[str] = []
-    client_timeout = max(15, int(os.environ.get("YT_CLIENT_TIMEOUT", "30") or 30))
+    client_timeout = max(25, int(os.environ.get("YT_CLIENT_TIMEOUT", "60") or 60))
     provider_up = _provider_is_reachable()
     logger.info(
         "Starting YouTube extraction (subprocess): quality=%s cookies=%s provider=%s yt-dlp=%s attempts=%s",
@@ -403,7 +411,7 @@ def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | N
         attempt_dir = root_dir / f"attempt_{index}_{player_client}"
         attempt_dir.mkdir(parents=True, exist_ok=True)
         progress_state["text"] = f"Trying YouTube player client {player_client} ({index}/{len(attempts)})..."
-        cmd = _build_ytdlp_cli_cmd(url, quality, attempt_dir, player_client, cookies)
+        cmd = _build_ytdlp_cli_cmd(url, quality, attempt_dir, player_client, cookies, provider_up=provider_up)
         logger.info("YouTube attempt %s/%s: client=%s cookies=%s", index, len(attempts), player_client, bool(cookies))
 
         proc: subprocess.Popen | None = None
