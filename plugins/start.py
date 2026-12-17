@@ -99,6 +99,7 @@ async def help_handler(client: Client, message: Message):
         "<code>/epub2pdf</code> — reply to an .epub file to convert it to PDF\n"
         "<code>/pdf2img [1-5|images|zip]</code> — reply to a .pdf to render pages or extract images\n"
         "<code>/redditdl URL</code> (or <code>/reddit URL</code>) — download Reddit videos, photos &amp; galleries\n"
+        "<code>/terabox URL</code> (or <code>/tb URL</code>) — download TeraBox files &amp; videos\n"
         "<code>/ocr [pdf|text|1-10]</code> — reply to any image or PDF to make text selectable\n\n"
         "Use double quotes around titles or filenames that contain spaces."
     )

@@ -164,6 +164,8 @@ async def register_bot_commands(bot):
         BotCommand("pdf2img", "Convert PDF pages or extract images"),
         BotCommand("redditdl", "Download a Reddit video, photo or gallery"),
         BotCommand("redditstatus", "Check Reddit downloader readiness"),
+        BotCommand("terabox", "Download files/videos from a TeraBox link"),
+        BotCommand("teraboxstatus", "Check TeraBox downloader readiness"),
         BotCommand("ocr", "Make any image or scanned PDF selectable"),
         BotCommand("ocrstatus", "Check OCR engine readiness"),
         BotCommand("logs", "Download recent bot logs (owner)"),
