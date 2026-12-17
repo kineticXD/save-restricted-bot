@@ -151,7 +151,11 @@ async def menu_callback(client: Client, query: CallbackQuery):
             "• `/pdf2img [1-5|images|zip]` converts PDF pages or extracts embedded images.\n"
             "• `/redditdl URL` downloads Reddit videos, photos, GIFs & galleries.\n"
             "• `/terabox URL` downloads TeraBox files & videos (`/setteraboxcookie` optional).\n"
-            "• `/ocr` converts any image or scanned PDF into a selectable-text PDF or plain text.\n\n"
+            "• `/ocr` converts any image or scanned PDF into a selectable-text PDF or plain text.\n"
+            "• `/xdl`, `/music`, `/gdl`, `/dl` download X/Twitter, MP3s, Google Drive &amp; direct links.\n"
+            "• `/compress`, `/split`, `/toaudio`, `/trim`, `/sub` provide ffmpeg &amp; subtitle tools.\n"
+            "• `/mergepdf`, `/splitpdf`, `/watermark`, `/pdf2epub` handle PDF editing &amp; conversion.\n"
+            "• `/plugins` opens the full power-suite hub (`/autodetect`, `/mirror`, `/retry`, `/setname`).\n\n"
             "Open `/help` for the complete command list.",
         ),
     }

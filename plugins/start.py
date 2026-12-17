@@ -100,7 +100,13 @@ async def help_handler(client: Client, message: Message):
         "<code>/pdf2img [1-5|images|zip]</code> — reply to a .pdf to render pages or extract images\n"
         "<code>/redditdl URL</code> (or <code>/reddit URL</code>) — download Reddit videos, photos &amp; galleries\n"
         "<code>/terabox URL</code> (or <code>/tb URL</code>) — download TeraBox files &amp; videos\n"
-        "<code>/ocr [pdf|text|1-10]</code> — reply to any image or PDF to make text selectable\n\n"
+        "<code>/ocr [pdf|text|1-10]</code> — reply to any image or PDF to make text selectable\n"
+        "<code>/xdl URL</code> (or <code>/x</code>, <code>/twitter</code>) — download X/Twitter videos, GIFs &amp; photos\n"
+        "<code>/music QUERY|URL</code> (or <code>/mp3</code>, <code>/song</code>) — download MP3 audio\n"
+        "<code>/gdl URL</code> / <code>/dl URL</code> — Google Drive &amp; direct HTTP downloads\n"
+        "<code>/compress</code>, <code>/split</code>, <code>/toaudio</code>, <code>/trim</code>, <code>/sub</code> — media tools\n"
+        "<code>/mergepdf</code>, <code>/splitpdf</code>, <code>/watermark</code>, <code>/pdf2epub</code> — PDF tools\n"
+        "<code>/autodetect on|off</code>, <code>/mirror</code>, <code>/retry</code>, <code>/setname</code>, <code>/plugins</code> — automation &amp; hub\n\n"
         "Use double quotes around titles or filenames that contain spaces."
     )
     await message.reply_text(text, parse_mode=enums.ParseMode.HTML)
