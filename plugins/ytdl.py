@@ -359,7 +359,7 @@ def _build_ytdlp_cli_cmd(
         "--fragment-retries", "2",
         "--extractor-retries", "1",
         "--file-access-retries", "2",
-        "--concurrent-fragment-downloads", "4",
+        "--concurrent-fragments", "4",
         "--js-runtimes", "node",
         "--remote-components", "ejs:github",
         "--extractor-args", f"youtube:player_client={player_client}",
