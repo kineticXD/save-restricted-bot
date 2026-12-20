@@ -350,6 +350,7 @@ def _build_ytdlp_cli_cmd(
         "--newline",
         "--progress",
         "--no-colors",
+        "--verbose",
         "--no-part",
         "--no-continue",
         "--force-ipv4",
@@ -394,7 +395,7 @@ def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | N
 
     attempts = _build_attempts(cookie_path)
     failures: list[str] = []
-    client_timeout = max(25, int(os.environ.get("YT_CLIENT_TIMEOUT", "60") or 60))
+    client_timeout = max(20, int(os.environ.get("YT_CLIENT_TIMEOUT", "40") or 40))
     provider_up = _provider_is_reachable()
     logger.info(
         "Starting YouTube extraction (subprocess): quality=%s cookies=%s provider=%s yt-dlp=%s attempts=%s",
@@ -438,13 +439,32 @@ def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | N
                     output_lines.append(line)
                     if len(output_lines) > 120:
                         output_lines.pop(0)
+                    lower = line.lower()
+                    clean = re.sub(r"\s+", " ", line).strip()
+
                     if "[download]" in line and "%" in line:
                         started_dl.set()
-                        clean = re.sub(r"\s+", " ", line.replace("[download]", "")).strip()[:80]
-                        progress_state["text"] = f"Downloading with {player_client} ({index}/{len(attempts)}) — {clean}"
+                        detail = re.sub(r"\s+", " ", line.replace("[download]", "")).strip()[:80]
+                        progress_state["text"] = (
+                            f"Downloading with {player_client} ({index}/{len(attempts)}) — {detail}"
+                        )
                     elif "[Merger]" in line or "[ExtractAudio]" in line:
                         started_dl.set()
-                        progress_state["text"] = f"Processing with {player_client}..."
+                        progress_state["text"] = f"Processing downloaded media with {player_client}..."
+                    elif "generating a" in lower and "po token" in lower:
+                        progress_state["text"] = "Requesting a YouTube PO token from the local provider..."
+                    elif "sign in to confirm" in lower or "not a bot" in lower:
+                        progress_state["text"] = "YouTube returned a bot-verification challenge; checking fallback clients..."
+                    elif "po token" in lower or "[pot:" in lower or "bgutil" in lower:
+                        progress_state["text"] = f"PO-token step ({player_client}): {clean[:76]}"
+                    elif any(marker in lower for marker in (
+                        "downloading webpage", "downloading player", "player api",
+                        "player response", "extracting url", "downloading tv client",
+                        "downloading mweb client", "downloading ios player",
+                    )):
+                        progress_state["text"] = f"YouTube extraction ({player_client}): {clean[:76]}"
+                    elif "error:" in lower or "warning:" in lower:
+                        progress_state["text"] = f"{player_client} response: {clean[:76]}"
 
             reader = threading.Thread(target=_reader, daemon=True)
             reader.start()
@@ -1147,6 +1167,12 @@ async def _run_ytpl_job(
                         return
                     logger.warning("Playlist item #%s failed (%s): %s", pos, entry["url"], item_exc)
                     failed.append(f"#{pos} {entry['title'][:40]}")
+                    failure_detail = re.sub(r"\s+", " ", str(item_exc)).strip()[:220]
+                    await status_box.update(
+                        f"⚠️ [{pos}/{end_idx}] Could not download: {entry['title'][:48]}\n"
+                        f"{failure_detail or 'Unknown yt-dlp error'}",
+                        force=True,
+                    )
                     if "bot-verification" in str(item_exc).lower() or "not a bot" in str(item_exc).lower():
                         consecutive_bot_blocks += 1
                         if consecutive_bot_blocks >= 2:
