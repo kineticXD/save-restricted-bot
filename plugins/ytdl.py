@@ -301,21 +301,29 @@ def _classify_failure(error: str) -> str:
 
 
 def _build_attempts(cookie_path: Path | None) -> list[tuple[str, Path | None, str]]:
+    """Prefer yt-dlp's maintained client selection before legacy forced clients.
+
+    Forcing mweb first can spend a long time fetching a player script/attestation
+    before yt-dlp gets a chance to try its current default client set. The default
+    set is updated alongside YouTube changes and is the safest first attempt.
+    """
     attempts: list[tuple[str, Path | None, str]] = []
     if cookie_path:
+        attempts.append(("default", cookie_path, "default YouTube clients + cookies"))
+        attempts.append(("android_vr", None, "android_vr without cookies (no GVS PO token required)"))
         attempts.extend([
-            ("mweb", cookie_path, "mweb + cookies + PO token"),
             ("web_safari", cookie_path, "web_safari + cookies + PO token"),
-            # The tv client does not use the same GVS PO-token flow. Try it only
-            # with a cookie jar, since anonymous tv results can be restricted/DRM-only.
+            ("mweb", cookie_path, "mweb + cookies + PO token"),
+            # TV clients may return DRM-only formats with logged-in cookies.
             ("tv", cookie_path, "tv + cookies (no GVS PO token required)"),
         ])
-    attempts.extend([
-        ("mweb", None, "mweb without cookies + PO token"),
-        ("web_safari", None, "web_safari without cookies + PO token"),
-    ])
-    # android_vr does not require a PO token, though it has known content limitations.
-    attempts.append(("android_vr", None, "android_vr without cookies (no PO token required)"))
+    else:
+        attempts.extend([
+            ("default", None, "default YouTube clients"),
+            ("android_vr", None, "android_vr without cookies (no GVS PO token required)"),
+            ("web_safari", None, "web_safari without cookies + PO token"),
+            ("mweb", None, "mweb without cookies + PO token"),
+        ])
     return attempts
 
 
@@ -357,7 +365,7 @@ def _build_ytdlp_cli_cmd(
         "--write-thumbnail",
         "--write-info-json",
         "--force-overwrites",
-        "--socket-timeout", str(min(DOWNLOAD_TIMEOUT, 15)),
+        "--socket-timeout", str(min(DOWNLOAD_TIMEOUT, 10)),
         "--retries", "1",
         "--fragment-retries", "2",
         "--extractor-retries", "1",
@@ -395,7 +403,7 @@ def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | N
 
     attempts = _build_attempts(cookie_path)
     failures: list[str] = []
-    client_timeout = max(20, int(os.environ.get("YT_CLIENT_TIMEOUT", "40") or 40))
+    client_timeout = max(15, int(os.environ.get("YT_CLIENT_TIMEOUT", "25") or 25))
     provider_up = _provider_is_reachable()
     logger.info(
         "Starting YouTube extraction (subprocess): quality=%s cookies=%s provider=%s yt-dlp=%s attempts=%s",
