@@ -151,6 +151,7 @@ async def register_bot_commands(bot):
         BotCommand("resetguard", "Reset the FloodWait safety circuit"),
         BotCommand("cancel", "Cancel the active batch"),
         BotCommand("ytdl", "Download a YouTube video or Short"),
+        BotCommand("ytpl", "Download a YouTube playlist in sequence"),
         BotCommand("ytstatus", "Check YouTube downloader readiness"),
         BotCommand("setytcookies", "Save a YouTube cookies.txt file"),
         BotCommand("clearytcookies", "Remove saved YouTube cookies"),

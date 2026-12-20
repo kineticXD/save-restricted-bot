@@ -89,6 +89,7 @@ async def help_handler(client: Client, message: Message):
         "<code>/stats</code> — transfer status\n"
         "<code>/cancel</code> — cancel the active batch\n"
         "<code>/ytdl URL [720p|1080p|audio]</code> — download a YouTube video/Short\n"
+        "<code>/ytpl URL [720p|1080p|audio] [1-20]</code> — download a YouTube playlist in order\n"
         "<code>/ytstatus</code> — check downloader, cookies and PO-token provider\n"
         "<code>/setytcookies</code> — reply to a Netscape cookies.txt file to save it\n"
         "<code>/clearytcookies</code> — remove locally saved YouTube cookies\n"

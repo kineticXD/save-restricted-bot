@@ -1,3 +1,4 @@
+import os
 
 import asyncio
 import logging
@@ -42,11 +43,11 @@ from plugins.transfer import (
 
 logger = logging.getLogger(__name__)
 
-MAX_BATCH = 500                    # selected-topic messages per range
-MAX_SCAN_SPAN = 10_000             # chat-wide message IDs to inspect per range
-MAX_BATCH_RANGES = 10              # up to 10 start/end pairs in one command
-MAX_MULTI_SCAN_SPAN = 50_000       # total ID span across all ranges
-MAX_MULTI_MESSAGES = 2_000        # total selected messages across all ranges
+MAX_BATCH = int(os.environ.get("MAX_BATCH", 4_000))                      # selected-topic messages per range
+MAX_SCAN_SPAN = int(os.environ.get("MAX_SCAN_SPAN", 20_000))             # chat-wide message IDs to inspect per range
+MAX_BATCH_RANGES = int(os.environ.get("MAX_BATCH_RANGES", 20))           # up to 20 start/end pairs in one command
+MAX_MULTI_SCAN_SPAN = int(os.environ.get("MAX_MULTI_SCAN_SPAN", 100_000))  # total ID span across all ranges
+MAX_MULTI_MESSAGES = int(os.environ.get("MAX_MULTI_MESSAGES", 10_000))   # total selected messages across all ranges
 FETCH_CHUNK = 100
 active_jobs = {}
 pause_events: dict[int, asyncio.Event] = {}

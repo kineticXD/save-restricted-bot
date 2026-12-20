@@ -88,7 +88,7 @@ async def menu_callback(client: Client, query: CallbackQuery):
             "📚 **BATCH UPLOAD**\n\n"
             "Use two links from the same chat:\n"
             "`/batch <first_link> <last_link>`\n\n"
-            "Maximum: 500 messages per range. Add `--title \"Percentages\"` after a link pair to post a section heading. "
+            "Maximum: 4,000 messages per range (configurable via MAX_BATCH). Add `--title \"Percentages\"` after a link pair to post a section heading. "
             "Use `/cancel` to stop an active batch. Skipped/unsupported items are included in the final report.",
         ),
         "multibatch": (
@@ -144,6 +144,7 @@ async def menu_callback(client: Client, query: CallbackQuery):
             "• The source account must be able to access source content.\n"
             "• Batch uploads run sequentially with rate-limit protection.\n"
             "• `/ytdl URL [720p|1080p|audio]` downloads YouTube videos/Shorts to the configured destination.\n"
+            "• `/ytpl URL [quality] [1-20]` downloads a YouTube playlist one by one with YouTube captions.\n"
             "• `/ytstatus` checks the downloader and PO-token provider.\n"
             "• `/igdl URL [best|720p|audio]` downloads Instagram Reels, Videos & Carousels.\n"
             "• `/pindl URL` downloads Pinterest videos & pictures (no /settarget needed in DM).\n"

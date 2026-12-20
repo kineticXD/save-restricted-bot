@@ -575,6 +575,9 @@ async def youtube_download_command(client: Client, message: Message):
         return
 
     actor_id = get_actor_id(message)
+    if is_youtube_playlist_url(url):
+        await _run_ytpl_job(client, message, actor_id, url, quality or '720p', '')
+        return
     if not quality:
         import secrets as _secrets
         token = _secrets.token_hex(4)
@@ -821,3 +824,356 @@ async def clear_youtube_cookies_command(client: Client, message: Message):
         ("✅ Local YouTube cookies removed." if removed else "No local YouTube cookie file was present.")
         + "\nTo disable environment-provided cookies after a restart, also remove YT_COOKIES_B64 from Railway Variables."
     )
+
+
+MAX_YT_PLAYLIST = int(os.environ.get("MAX_YT_PLAYLIST", 100))
+
+
+def is_youtube_playlist_url(url: str) -> bool:
+    """Return True for dedicated YouTube playlist URLs (or list= without a single v= video)."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    path = (parsed.path or "").lower()
+    qs = parsed.query or ""
+    has_list = bool(re.search(r"(?:^|&)list=[^&]+", qs))
+    has_video = bool(re.search(r"(?:^|&)v=[^&]+", qs))
+    return has_list and (path.startswith("/playlist") or not has_video)
+
+
+def parse_playlist_range(spec: str, total: int) -> tuple[int, int]:
+    """Parse 1-based playlist range like '', '1-10', '5-', '-8', or '3'."""
+    if total <= 0:
+        raise ValueError("Playlist contains no accessible videos.")
+    raw = (spec or "").strip()
+    if not raw:
+        return 1, total
+    m = re.fullmatch(r"(\d+)?\s*-\s*(\d+)?", raw)
+    if m:
+        s_str, e_str = m.groups()
+        if not s_str and not e_str:
+            raise ValueError("Range must look like 1-10, 5-, -8, or 3.")
+        start = int(s_str) if s_str else 1
+        end = int(e_str) if e_str else total
+    elif re.fullmatch(r"\d+", raw):
+        start = end = int(raw)
+    else:
+        raise ValueError("Range must look like 1-10, 5-, -8, or 3.")
+    start = max(1, start)
+    end = min(total, end)
+    if start > end:
+        raise ValueError(f"Invalid range {raw!r} for a playlist with {total} video(s).")
+    return start, end
+
+
+def build_youtube_caption(info: dict, index: int | None = None, total: int | None = None) -> str:
+    """Format a Telegram caption from YouTube's own title, channel, description & link."""
+    title = str(info.get("title") or "YouTube video").strip()
+    uploader = str(info.get("uploader") or info.get("channel") or "").strip()
+    desc = str(info.get("description") or "").strip()
+    webpage_url = str(info.get("webpage_url") or info.get("original_url") or "").strip()
+
+    header = f"[{index}/{total}] {title}" if (index is not None and total is not None) else title
+    lines = [header]
+    if uploader:
+        lines.append(f"Channel: {uploader}")
+    if desc:
+        compact_desc = re.sub(r"\n{3,}", "\n\n", desc).strip()
+        if len(compact_desc) > 550:
+            compact_desc = compact_desc[:547].rstrip() + "..."
+        lines.extend(["", compact_desc])
+    if webpage_url:
+        lines.extend(["", webpage_url])
+    return "\n".join(lines)[:1024]
+
+
+def _parse_playlist_args(message: Message) -> tuple[str, str, str]:
+    command = getattr(message, "command", None) or []
+    args = [str(item).strip() for item in command[1:] if str(item).strip()]
+    if not args:
+        args = (message.text or "").split()[1:]
+    if not args:
+        raise ValueError(
+            "Usage: <code>/ytpl PLAYLIST_URL [best|1080p|720p|480p|360p|audio] [start-end]</code>\n"
+            "Example: <code>/ytpl https://youtube.com/playlist?list=... 720p 1-15</code>"
+        )
+    url = _validate_youtube_url(args[0])
+    allowed_q = {"best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "audio"}
+    quality = "720p"
+    range_spec = ""
+    for token in args[1:]:
+        low = token.lower()
+        if low in allowed_q:
+            quality = low
+        elif re.fullmatch(r"\d*-\d*|\d+", token):
+            range_spec = token
+        else:
+            raise ValueError(
+                f"Unknown option <code>{html.escape(token)}</code>. "
+                "Use a quality (best/1080p/720p/480p/360p/audio) and/or a range like 1-10."
+            )
+    return url, quality, range_spec
+
+
+def _extract_playlist_entries_sync(
+    url: str,
+    cookie_path: Path | None,
+    cancel_event: asyncio.Event | None = None,
+) -> tuple[str, list[dict]]:
+    """Fetch playlist metadata in a killable yt-dlp subprocess (--flat-playlist)."""
+    cmd = [
+        sys.executable,
+        "-m",
+        "yt_dlp",
+        "--flat-playlist",
+        "--dump-single-json",
+        "--no-warnings",
+        "--force-ipv4",
+    ]
+    tmp_cookie: Path | None = None
+    if cookie_path and cookie_path.is_file():
+        tmp_cookie = Path(tempfile.mkstemp(prefix="ytpl-ck-", suffix=".txt")[1])
+        shutil.copy2(cookie_path, tmp_cookie)
+        cmd.extend(["--cookies", str(tmp_cookie)])
+    cmd.append(url)
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 60.0
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                _kill_process_tree(proc)
+                raise YouTubeDownloadFailed("Playlist scan cancelled by user.")
+            if time.monotonic() > deadline:
+                _kill_process_tree(proc)
+                raise YouTubeDownloadFailed("Playlist scan timed out after 60s.")
+            time.sleep(0.25)
+        stdout, stderr = proc.communicate(timeout=5)
+        if proc.returncode != 0:
+            raise YouTubeDownloadFailed(
+                f"Could not read playlist: {(stderr or stdout or 'yt-dlp failed')[:400]}"
+            )
+        payload = json.loads(stdout or "{}")
+    finally:
+        if tmp_cookie:
+            try:
+                tmp_cookie.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    pl_title = str(payload.get("title") or "YouTube Playlist").strip()
+    raw_entries = payload.get("entries") or []
+    entries: list[dict] = []
+    for item in raw_entries:
+        if not isinstance(item, dict):
+            continue
+        vid_id = str(item.get("id") or "").strip()
+        raw_url = str(item.get("url") or "").strip()
+        if raw_url.startswith("http"):
+            entry_url = raw_url
+        elif vid_id:
+            entry_url = f"https://www.youtube.com/watch?v={vid_id}"
+        else:
+            continue
+        entries.append({
+            "id": vid_id,
+            "title": str(item.get("title") or vid_id or "Untitled").strip(),
+            "url": entry_url,
+        })
+    return pl_title, entries
+
+
+async def _run_ytpl_job(
+    client: Client,
+    message: Message,
+    actor_id: int,
+    url: str,
+    quality: str,
+    range_spec: str,
+) -> None:
+    try:
+        target_chat, thread_id = await get_destination(message, actor_id, client=client)
+    except LookupError as exc:
+        await message.reply_text(f"🎯 {exc}")
+        return
+
+    if not await ensure_peer(client, target_chat):
+        await message.reply_text(
+            "❌ The bot cannot access the configured destination. Add it to that group as a regular member, then retry."
+        )
+        return
+
+    if _DOWNLOAD_LOCK.locked():
+        await message.reply_text("⏳ Another YouTube download is already running. Try again when it finishes.")
+        return
+
+    cancel_ev = asyncio.Event()
+    _YTDL_CANCEL_EVENTS[actor_id] = cancel_ev
+    status_box = StatusBox(
+        None,
+        message.reply_text,
+        owner_key=actor_id,
+        markup_fn=lambda: InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Cancel", callback_data=f"ytdl_cancel:{actor_id}")]]),
+    )
+    await status_box.update("🔎 Scanning YouTube playlist entries...", force=True)
+
+    uploaded = 0
+    failed: list[str] = []
+    try:
+        cookie_path = _cookie_file_from_environment()
+        async with _DOWNLOAD_LOCK:
+            pl_title, entries = await asyncio.to_thread(
+                _extract_playlist_entries_sync, url, cookie_path, cancel_ev
+            )
+            total_in_pl = len(entries)
+            start_idx, end_idx = parse_playlist_range(range_spec, total_in_pl)
+            selected = entries[start_idx - 1 : end_idx]
+            if len(selected) > MAX_YT_PLAYLIST:
+                raise ValueError(
+                    f"Selected range has {len(selected)} videos; max per /ytpl run is {MAX_YT_PLAYLIST} "
+                    f"(use a range like 1-{MAX_YT_PLAYLIST} or raise MAX_YT_PLAYLIST)."
+                )
+
+            await status_box.update(
+                f"📃 Playlist: {pl_title[:80]}\n"
+                f"Found {total_in_pl} video(s) • Downloading #{start_idx}–#{end_idx} ({len(selected)} total) in {quality}...",
+                force=True,
+            )
+
+            for pos, entry in enumerate(selected, start=start_idx):
+                if cancel_ev.is_set():
+                    await status_box.update(
+                        f"🛑 Playlist stopped by user after {uploaded} uploaded, {len(failed)} failed.",
+                        force=True,
+                    )
+                    return
+
+                item_root = Path(tempfile.mkdtemp(prefix="waguri-ytpl-", dir="/tmp"))
+                progress_state = {"text": f"[{pos}/{end_idx}] Starting {entry['title'][:40]}..."}
+                item_started = time.monotonic()
+                try:
+                    await status_box.update(
+                        f"⏬ [{pos}/{end_idx}] Downloading: {entry['title'][:60]}", force=True
+                    )
+                    dl_task = asyncio.create_task(
+                        asyncio.to_thread(
+                            _download_sync,
+                            entry["url"],
+                            quality,
+                            item_root,
+                            cookie_path,
+                            progress_state,
+                            cancel_ev,
+                        )
+                    )
+                    last_line = ""
+                    while not dl_task.done():
+                        await asyncio.sleep(3)
+                        latest = progress_state.get("text", "")
+                        if latest:
+                            elapsed = int(time.monotonic() - item_started)
+                            line = f"⏬ [{pos}/{end_idx}] {latest} • {elapsed}s"
+                            if line != last_line:
+                                last_line = line
+                                await status_box.update(line)
+                    downloaded, info = await dl_task
+
+                    title = str(info.get("title") or entry["title"] or downloaded.stem)
+                    info.setdefault("webpage_url", entry["url"])
+                    caption = build_youtube_caption(info, index=pos, total=total_in_pl)
+                    thumb_path = _prepare_yt_thumbnail(downloaded, downloaded.parent)
+
+                    async def on_upload_stage(text: str, _pos: int = pos, _end: int = end_idx):
+                        await status_box.update(f"[{_pos}/{_end}] {text}")
+
+                    progress = _progress_cb(on_upload_stage, f"⬆️ Uploading {title[:36]}")
+                    common = {
+                        "chat_id": target_chat,
+                        "caption": caption,
+                        "parse_mode": ParseMode.DISABLED,
+                        "message_thread_id": thread_id,
+                        "progress": progress,
+                    }
+                    suffix = downloaded.suffix.lower()
+                    if quality == "audio" or suffix in {".mp3", ".m4a", ".opus"}:
+                        t_key = _thumb_param_name(client.send_audio)
+                        if thumb_path and t_key:
+                            common[t_key] = thumb_path
+                        await safe_execute(
+                            client.send_audio,
+                            audio=str(downloaded),
+                            title=title[:64],
+                            duration=int(info.get("duration") or 0),
+                            **common,
+                        )
+                    elif suffix == ".mp4":
+                        t_key = _thumb_param_name(client.send_video)
+                        if thumb_path and t_key:
+                            common[t_key] = thumb_path
+                        w = int(info.get("width") or 0)
+                        h = int(info.get("height") or 0)
+                        extra_dims = {"width": w, "height": h} if (w > 0 and h > 0) else {}
+                        await safe_execute(
+                            client.send_video,
+                            video=str(downloaded),
+                            duration=int(info.get("duration") or 0),
+                            supports_streaming=True,
+                            **extra_dims,
+                            **common,
+                        )
+                    else:
+                        t_key = _thumb_param_name(client.send_document)
+                        if thumb_path and t_key:
+                            common[t_key] = thumb_path
+                        await safe_execute(client.send_document, document=str(downloaded), **common)
+
+                    uploaded += 1
+                except Exception as item_exc:  # noqa: BLE001
+                    if cancel_ev.is_set():
+                        await status_box.update(
+                            f"🛑 Playlist stopped by user after {uploaded} uploaded, {len(failed)} failed.",
+                            force=True,
+                        )
+                        return
+                    logger.warning("Playlist item #%s failed (%s): %s", pos, entry["url"], item_exc)
+                    failed.append(f"#{pos} {entry['title'][:40]}")
+                finally:
+                    shutil.rmtree(item_root, ignore_errors=True)
+
+        status_box.markup_fn = None
+        summary = (
+            f"✅ Playlist complete: {pl_title[:80]}\n"
+            f"Uploaded: {uploaded}/{len(selected)} • Failed: {len(failed)}"
+        )
+        if failed:
+            summary += "\nSkipped: " + ", ".join(failed[:10])
+            if len(failed) > 10:
+                summary += f" (+{len(failed) - 10} more)"
+        await status_box.update(summary, force=True)
+    except Exception as exc:  # noqa: BLE001
+        status_box.markup_fn = None
+        logger.exception("/ytpl command failed")
+        await status_box.update(f"❌ YouTube playlist failed: {str(exc)[:700]}", force=True)
+    finally:
+        _YTDL_CANCEL_EVENTS.pop(actor_id, None)
+
+
+@Client.on_message(filters.command(["ytpl", "playlist"]) & authorized_filter())
+async def youtube_playlist_command(client: Client, message: Message):
+    if yt_dlp is None:
+        await message.reply_text("❌ yt-dlp is missing. Rebuild the image after updating requirements.txt.")
+        return
+    try:
+        url, quality, range_spec = _parse_playlist_args(message)
+    except ValueError as exc:
+        await message.reply_text(str(exc), parse_mode=ParseMode.HTML)
+        return
+    actor_id = get_actor_id(message)
+    await _run_ytpl_job(client, message, actor_id, url, quality, range_spec)
