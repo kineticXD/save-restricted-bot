@@ -361,7 +361,8 @@ def _build_ytdlp_cli_cmd(
         "--fragment-retries", "2",
         "--extractor-retries", "1",
         "--file-access-retries", "2",
-        "--concurrent-fragments", "4",
+        "--concurrent-fragments", os.environ.get("YT_CONCURRENT_FRAGMENTS", "2"),
+        "--no-cache-dir",
         "--extractor-args", f"youtube:player_client={player_client}",
         "-f", _format_selector(quality),
         "-o", str(attempt_dir / "%(title).100s [%(id)s].%(ext)s"),
@@ -755,7 +756,7 @@ async def ytdl_cancel_callback(client: Client, query: CallbackQuery):
 
 @Client.on_message(filters.command("ytstatus") & authorized_filter())
 async def youtube_status_command(client: Client, message: Message):
-    await message.reply_text(_status_command_help(), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    await message.reply_text(_status_command_help(), parse_mode=ParseMode.HTML)
 
 
 @Client.on_message(filters.command("setytcookies") & filters.user(OWNER_ID))
@@ -1026,6 +1027,7 @@ async def _run_ytpl_job(
 
     uploaded = 0
     failed: list[str] = []
+    consecutive_bot_blocks = 0
     try:
         cookie_path = _cookie_file_from_environment()
         async with _DOWNLOAD_LOCK:
@@ -1135,6 +1137,7 @@ async def _run_ytpl_job(
                         await safe_execute(client.send_document, document=str(downloaded), **common)
 
                     uploaded += 1
+                    consecutive_bot_blocks = 0
                 except Exception as item_exc:  # noqa: BLE001
                     if cancel_ev.is_set():
                         await status_box.update(
@@ -1144,6 +1147,18 @@ async def _run_ytpl_job(
                         return
                     logger.warning("Playlist item #%s failed (%s): %s", pos, entry["url"], item_exc)
                     failed.append(f"#{pos} {entry['title'][:40]}")
+                    if "bot-verification" in str(item_exc).lower() or "not a bot" in str(item_exc).lower():
+                        consecutive_bot_blocks += 1
+                        if consecutive_bot_blocks >= 2:
+                            status_box.markup_fn = None
+                            await status_box.update(
+                                "⚠️ Stopped playlist early after 2 consecutive YouTube bot-verification blocks.\n"
+                                "Set YT_COOKIES_B64 in Render Environment (so cookies survive restarts) and retry.",
+                                force=True,
+                            )
+                            return
+                    else:
+                        consecutive_bot_blocks = 0
                 finally:
                     shutil.rmtree(item_root, ignore_errors=True)
 
