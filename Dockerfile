@@ -23,6 +23,8 @@ FROM python:3.12-slim-bookworm
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     OMP_THREAD_LIMIT=1 \
+    MALLOC_ARENA_MAX=2 \
+    NODE_OPTIONS="--max-old-space-size=128" \
     YTDL_POT_PROVIDER_URL=http://127.0.0.1:4416 \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 
@@ -47,4 +49,4 @@ USER waguri
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:' + __import__('os').environ.get('PORT', '8080') + '/health', timeout=3)" || exit 1
 
-CMD ["sh", "-c", "node /opt/bgutil-ytdlp-pot-provider/server/build/main.js --host 127.0.0.1 --port 4416 & echo BGUTIL_PROVIDER_PID=$!; sleep 1; echo CONTAINER_STARTED; exec python -u main.py"]
+CMD ["sh", "-c", "if [ \"$ENABLE_BGUTIL_SERVER\" = \"1\" ]; then node /opt/bgutil-ytdlp-pot-provider/server/build/main.js --host 127.0.0.1 --port 4416 & echo BGUTIL_PROVIDER_PID=$!; sleep 1; else echo BGUTIL_DISABLED_LOW_RAM=1; fi; echo CONTAINER_STARTED; exec python -u main.py"]

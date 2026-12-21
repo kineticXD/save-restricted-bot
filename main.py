@@ -78,8 +78,8 @@ def create_clients():
 
     def _client_perf_kwargs() -> dict:
         desired = {
-            "max_concurrent_transmissions": int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", 8) or 8),
-            "workers": int(os.environ.get("CLIENT_WORKERS", 16) or 16),
+            "max_concurrent_transmissions": int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", 2) or 2),
+            "workers": int(os.environ.get("CLIENT_WORKERS", 4) or 4),
             "sleep_threshold": 30,
         }
         try:
