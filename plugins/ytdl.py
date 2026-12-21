@@ -375,8 +375,8 @@ def _build_ytdlp_cli_cmd(
         "-f", _format_selector(quality),
         "-o", str(attempt_dir / "%(title).100s [%(id)s].%(ext)s"),
     ]
-    use_node = os.environ.get("YT_USE_NODE", "0").strip().lower() in {"1", "true", "yes"}
-    if use_node and shutil.which("node") and player_client in {"default", "web", "web_safari", "mweb"}:
+    use_node = os.environ.get("YT_USE_NODE", "1").strip().lower() in {"1", "true", "yes"}
+    if use_node and shutil.which("node") and player_client in {"default", "tv", "web", "web_safari", "mweb"}:
         cmd.extend(["--js-runtimes", "node"])
     if provider_up and player_client in {"mweb", "web_safari", "web"}:
         cmd.extend(["--extractor-args", f"youtubepot-bgutilhttp:base_url={POT_PROVIDER_URL}"])
