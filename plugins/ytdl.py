@@ -309,20 +309,20 @@ def _build_attempts(cookie_path: Path | None) -> list[tuple[str, Path | None, st
     """
     attempts: list[tuple[str, Path | None, str]] = []
     if cookie_path:
-        attempts.append(("default", cookie_path, "default YouTube clients + cookies"))
-        attempts.append(("android_vr", None, "android_vr without cookies (no GVS PO token required)"))
         attempts.extend([
+            ("tv", cookie_path, "tv + cookies (lightweight, no PO token required)"),
+            ("android_vr", None, "android_vr without cookies (no PO token required)"),
             ("web_safari", cookie_path, "web_safari + cookies + PO token"),
             ("mweb", cookie_path, "mweb + cookies + PO token"),
-            # TV clients may return DRM-only formats with logged-in cookies.
-            ("tv", cookie_path, "tv + cookies (no GVS PO token required)"),
+            ("default", cookie_path, "default YouTube clients + cookies"),
         ])
     else:
         attempts.extend([
-            ("default", None, "default YouTube clients"),
-            ("android_vr", None, "android_vr without cookies (no GVS PO token required)"),
+            ("android_vr", None, "android_vr without cookies (no PO token required)"),
+            ("tv", None, "tv without cookies (lightweight)"),
             ("web_safari", None, "web_safari without cookies + PO token"),
             ("mweb", None, "mweb without cookies + PO token"),
+            ("default", None, "default YouTube clients"),
         ])
     return attempts
 
@@ -358,7 +358,6 @@ def _build_ytdlp_cli_cmd(
         "--newline",
         "--progress",
         "--no-colors",
-        "--verbose",
         "--no-part",
         "--no-continue",
         "--force-ipv4",
@@ -376,7 +375,8 @@ def _build_ytdlp_cli_cmd(
         "-f", _format_selector(quality),
         "-o", str(attempt_dir / "%(title).100s [%(id)s].%(ext)s"),
     ]
-    if shutil.which("node"):
+    use_node = os.environ.get("YT_USE_NODE", "0").strip().lower() in {"1", "true", "yes"}
+    if use_node and shutil.which("node") and player_client in {"default", "web", "web_safari", "mweb"}:
         cmd.extend(["--js-runtimes", "node"])
     if provider_up and player_client in {"mweb", "web_safari", "web"}:
         cmd.extend(["--extractor-args", f"youtubepot-bgutilhttp:base_url={POT_PROVIDER_URL}"])
@@ -403,7 +403,7 @@ def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | N
 
     attempts = _build_attempts(cookie_path)
     failures: list[str] = []
-    client_timeout = max(15, int(os.environ.get("YT_CLIENT_TIMEOUT", "25") or 25))
+    client_timeout = max(15, int(os.environ.get("YT_CLIENT_TIMEOUT", "35") or 35))
     provider_up = _provider_is_reachable()
     logger.info(
         "Starting YouTube extraction (subprocess): quality=%s cookies=%s provider=%s yt-dlp=%s attempts=%s",
@@ -427,6 +427,8 @@ def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | N
         proc: subprocess.Popen | None = None
         output_lines: list[str] = []
         started_dl = threading.Event()
+        last_activity = [time.monotonic()]
+        stall_timeout = max(25, int(os.environ.get("YT_STALL_TIMEOUT", "45") or 45))
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -452,12 +454,14 @@ def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | N
 
                     if "[download]" in line and "%" in line:
                         started_dl.set()
+                        last_activity[0] = time.monotonic()
                         detail = re.sub(r"\s+", " ", line.replace("[download]", "")).strip()[:80]
                         progress_state["text"] = (
                             f"Downloading with {player_client} ({index}/{len(attempts)}) — {detail}"
                         )
                     elif "[Merger]" in line or "[ExtractAudio]" in line:
                         started_dl.set()
+                        last_activity[0] = time.monotonic()
                         progress_state["text"] = f"Processing downloaded media with {player_client}..."
                     elif "generating a" in lower and "po token" in lower:
                         progress_state["text"] = "Requesting a YouTube PO token from the local provider..."
@@ -487,6 +491,9 @@ def _download_sync(url: str, quality: str, root_dir: Path, cookie_path: Path | N
                 if not started_dl.is_set() and now > extract_deadline:
                     _kill_process_tree(proc)
                     raise TimeoutError(f"Client {player_client} timed out during extraction ({client_timeout}s)")
+                if started_dl.is_set() and (now - last_activity[0]) > stall_timeout:
+                    _kill_process_tree(proc)
+                    raise TimeoutError(f"Client {player_client} stalled with no progress for {stall_timeout}s")
                 if now > total_deadline:
                     _kill_process_tree(proc)
                     raise TimeoutError(f"Client {player_client} exceeded total download timeout")
@@ -1110,7 +1117,7 @@ async def _run_ytpl_job(
                         if latest:
                             elapsed = int(time.monotonic() - item_started)
                             line = f"⏬ [{pos}/{end_idx}] {latest} • {elapsed}s"
-                            if line != last_line:
+                            if line != last_line or (elapsed % 9 == 0):
                                 last_line = line
                                 await status_box.update(line)
                     downloaded, info = await dl_task
