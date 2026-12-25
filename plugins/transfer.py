@@ -1326,28 +1326,91 @@ async def reupload(
     )
 
 
+def _build_copy_caption_kwargs(source_msg, custom_caption=None, preferences=None) -> tuple[dict, bool]:
+    """Return (copy_message kwargs, can_fast_copy) for caption rules.
+
+    Telegram's server-side copy_message can replace captions on media messages
+    instantly without downloading/re-uploading. Text-only messages whose text
+    changes under replace_rules are sent via reupload (fast send_message).
+    """
+    prefs = preferences or {}
+    caption_mode = prefs.get("caption_mode", "keep")
+    has_media = getattr(source_msg, "media", None) is not None
+    raw_text = getattr(source_msg, "text", None)
+    raw_caption = getattr(source_msg, "caption", None)
+
+    if not has_media and raw_text is not None:
+        if custom_caption is not None:
+            return {}, False
+        if caption_mode != "keep":
+            return {}, False
+        if prefs.get("replace_rules") and _replace_words(raw_text, prefs) != str(raw_text):
+            return {}, False
+        return {}, True
+
+    if custom_caption is not None:
+        return {"caption": _replace_words(custom_caption, prefs) or ""}, True
+
+    if caption_mode in {"remove", "none", "strip"}:
+        return {"caption": ""}, True
+
+    if prefs.get("replace_rules") and raw_caption is not None:
+        replaced = _replace_words(raw_caption, prefs)
+        if replaced != str(raw_caption):
+            return {"caption": replaced}, True
+
+    return {}, True
+
+
+def _is_bot_copy_access_error(exc: Exception) -> bool:
+    """True when sender (bot) cannot read source_chat for direct copy_message."""
+    name = type(exc).__name__.lower()
+    text = str(exc).upper()
+    return any(
+        token in name for token in (
+            "peeridinvalid", "channelprivate", "chatforbidden", "chatadminrequired",
+            "usernotparticipant", "messageidinvalid", "badrequest",
+        )
+    ) or any(
+        token in text for token in (
+            "PEER_ID_INVALID", "CHANNEL_PRIVATE", "CHAT_FORBIDDEN", "MESSAGE_ID_INVALID",
+            "USER_NOT_PARTICIPANT", "CHAT_ID_INVALID", "MSG_ID_INVALID",
+        )
+    )
+
+
 async def copy_or_reupload(
     reader, source_chat, source_msg, target_chat, thread_id=None,
     on_stage: StageCallback = None, sender=None, custom_filename=None,
     custom_caption=None, preferences=None,
 ) -> str:
-    """Copy when possible; refresh stale source references and re-upload on fallback."""
+    """Copy server-side when possible (including caption replacements); re-upload on fallback."""
     sender = sender or reader
     current_msg = source_msg
+    copy_kwargs, can_copy_text = _build_copy_caption_kwargs(
+        source_msg, custom_caption=custom_caption, preferences=preferences
+    )
+    copy_blocked = (
+        FORCE_REUPLOAD
+        or is_protected(source_msg)
+        or bool(custom_filename)
+        or bool(preferences and preferences.get("thumb_path"))
+        or not can_copy_text
+    )
 
-    if sender is reader and not (FORCE_REUPLOAD or is_protected(source_msg) or custom_filename or custom_caption is not None or preferences and preferences.get("caption_mode") != "keep" or preferences and preferences.get("replace_rules") or preferences and preferences.get("thumb_path") or preferences and preferences.get("auto_pin")):
+    if not copy_blocked:
+        call_kwargs = dict(
+            chat_id=target_chat,
+            from_chat_id=source_chat,
+            message_id=source_msg.id,
+            message_thread_id=thread_id,
+            **copy_kwargs,
+        )
         try:
-            await _send_result(
-                reader, "copy_message", target_chat, preferences,
-                chat_id=target_chat,
-                from_chat_id=source_chat,
-                message_id=source_msg.id,
-                message_thread_id=thread_id,
-            )
+            await _send_result(sender, "copy_message", target_chat, preferences, **call_kwargs)
             return "copied"
-
         except Exception as exc:  # noqa: BLE001
-            if not _is_copy_fallback_error(exc):
+            if not (_is_copy_fallback_error(exc) or (sender is not reader and _is_bot_copy_access_error(exc))):
                 raise
 
             logger.info(
@@ -1361,27 +1424,19 @@ async def copy_or_reupload(
                 source_chat,
                 getattr(source_msg, "id", None)
             )
-
             if refreshed is not None:
                 current_msg = refreshed
 
             # For an expired file reference, try copy once more with the newly
             # fetched message. If Telegram still rejects it, download and re-upload.
             if _is_file_reference_error(exc) and refreshed is not None:
+                call_kwargs["message_id"] = current_msg.id
                 try:
-                    await _send_result(
-                        reader, "copy_message", target_chat, preferences,
-                        chat_id=target_chat,
-                        from_chat_id=source_chat,
-                        message_id=current_msg.id,
-                        message_thread_id=thread_id,
-                    )
+                    await _send_result(sender, "copy_message", target_chat, preferences, **call_kwargs)
                     return "copied_after_refresh"
-
                 except Exception as retry_exc:  # noqa: BLE001
-                    if not _is_copy_fallback_error(retry_exc):
+                    if not (_is_copy_fallback_error(retry_exc) or (sender is not reader and _is_bot_copy_access_error(retry_exc))):
                         raise
-
                     logger.info(
                         "copy still unavailable after refresh for message %s (%s); re-uploading",
                         current_msg.id,
