@@ -151,6 +151,15 @@ def init_storage() -> None:
                 created_at TEXT NOT NULL
             )"""
         )
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS broadcast_targets (
+                chat_id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                chat_type TEXT NOT NULL DEFAULT 'private',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                added_at TEXT NOT NULL
+            )"""
+        )
     _INITIALIZED_PATHS.add(abs_path)
 
 
@@ -472,3 +481,56 @@ def clear_batch_queue(owner_id: int) -> int:
     with _database() as db:
         cur = db.execute("DELETE FROM batch_queue WHERE owner_id = ?", (int(owner_id),))
         return int(cur.rowcount or 0)
+
+
+def upsert_broadcast_target(chat_id: int, title: str = "", chat_type: str = "private") -> None:
+    _ensure_initialized()
+    norm_type = str(chat_type or "private").lower()
+    if "." in norm_type:
+        norm_type = norm_type.split(".")[-1]
+    with _database() as db:
+        db.execute(
+            """INSERT INTO broadcast_targets(chat_id, title, chat_type, enabled, added_at)
+               VALUES(?, ?, ?, 1, ?)
+               ON CONFLICT(chat_id) DO UPDATE SET
+                 title=CASE WHEN excluded.title != '' THEN excluded.title ELSE broadcast_targets.title END,
+                 chat_type=excluded.chat_type,
+                 enabled=1""",
+            (int(chat_id), str(title or "")[:120], norm_type, datetime.now(timezone.utc).isoformat()),
+        )
+
+
+def set_broadcast_target_enabled(chat_id: int, enabled: bool) -> None:
+    _ensure_initialized()
+    with _database() as db:
+        db.execute(
+            "UPDATE broadcast_targets SET enabled = ? WHERE chat_id = ?",
+            (1 if enabled else 0, int(chat_id)),
+        )
+
+
+def remove_broadcast_target(chat_id: int) -> bool:
+    _ensure_initialized()
+    with _database() as db:
+        cur = db.execute("DELETE FROM broadcast_targets WHERE chat_id = ?", (int(chat_id),))
+        return cur.rowcount > 0
+
+
+def list_broadcast_targets(only_enabled: bool = True, scope: str = "all") -> list[dict]:
+    _ensure_initialized()
+    clauses = []
+    params: list = []
+    if only_enabled:
+        clauses.append("enabled = 1")
+    scope_low = (scope or "all").lower()
+    if scope_low == "groups":
+        clauses.append("chat_type IN ('group', 'supergroup', 'channel')")
+    elif scope_low == "users":
+        clauses.append("chat_type = 'private'")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    with _database() as db:
+        rows = db.execute(
+            f"SELECT chat_id, title, chat_type, enabled, added_at FROM broadcast_targets {where} ORDER BY added_at",
+            params,
+        ).fetchall()
+    return [dict(r) for r in rows]
